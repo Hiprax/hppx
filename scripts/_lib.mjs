@@ -100,10 +100,15 @@ export async function readPkg() {
   return pkgCache;
 }
 
-export async function writePkg(json) {
-  const text = JSON.stringify(json, null, 2) + "\n";
-  await writeFile(resolve(ROOT, "package.json"), text, "utf8");
-  pkgCache = { json, text };
+// npm itself writes the version, so package.json and both version fields of
+// package-lock.json stay in step. No commit and no tag: release:tag creates the
+// tag, on main. --allow-same-version makes a repeated run harmless.
+export async function setPackageVersion(version, cwd = ROOT) {
+  await run("npm", ["version", version, "--no-git-tag-version", "--allow-same-version"], {
+    cwd,
+    silent: true,
+  });
+  pkgCache = undefined;
 }
 
 export async function readChangelog() {
@@ -116,23 +121,48 @@ export async function writeChangelog(content) {
   await writeFile(resolve(ROOT, "CHANGELOG.md"), content, "utf8");
 }
 
+export function changelogStub(version, title, date) {
+  return `## v${version} - ${title} (${date})\n\n_(fill in the changelog body before merging)_`;
+}
+
+// Put the stub directly under the `# Changelog` title, which is added when it is
+// missing, with exactly one blank line on each side (format:check rejects more).
+export function insertChangelogStub(changelog, stub) {
+  const title = /^# Changelog[ \t]*$/m.exec(changelog);
+  const titleEnd = title ? title.index + title[0].length : 0;
+  const head = title ? changelog.slice(0, titleEnd) : "# Changelog";
+  const rest = changelog.slice(titleEnd).replace(/^\s*\n/, "");
+  return `${head}\n\n${stub}\n${rest && `\n${rest}`}`;
+}
+
+// Ctrl+C, Ctrl+D and a script without a terminal close the input without an answer.
+// The pending question would then never settle, and Node would end the half-finished
+// script with exit code 0.
+async function prompt(text) {
+  const rl = createInterface({ input: stdin, output: stdout });
+  const closed = new Promise((_, reject) => {
+    rl.once("close", () => reject(new Error("No answer: the input was closed.")));
+  });
+  try {
+    return (await Promise.race([rl.question(text), closed])).trim();
+  } finally {
+    rl.close();
+  }
+}
+
 const SKIP_PROMPTS = process.argv.includes("--yes") || process.argv.includes("-y");
 export async function confirm(question, defaultYes = true) {
   if (SKIP_PROMPTS) return true;
-  const rl = createInterface({ input: stdin, output: stdout });
   const hint = defaultYes ? "[Y/n]" : "[y/N]";
-  const ans = (await rl.question(`${c.cyan("?")} ${question} ${hint} `)).trim().toLowerCase();
-  rl.close();
+  const ans = (await prompt(`${c.cyan("?")} ${question} ${hint} `)).toLowerCase();
   if (!ans) return defaultYes;
   return ans === "y" || ans === "yes";
 }
 
 export async function ask(question, defaultValue = "") {
   if (SKIP_PROMPTS) return defaultValue;
-  const rl = createInterface({ input: stdin, output: stdout });
   const hint = defaultValue ? c.dim(` (${defaultValue})`) : "";
-  const ans = (await rl.question(`${c.cyan("?")} ${question}${hint} `)).trim();
-  rl.close();
+  const ans = await prompt(`${c.cyan("?")} ${question}${hint} `);
   return ans || defaultValue;
 }
 
@@ -169,15 +199,21 @@ export function escapeRegex(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function usage(text) {
+export function usage(text, exitCode = 0) {
   console.log(text.trim());
-  process.exit(0);
+  process.exit(exitCode);
+}
+
+// An exit code is one byte: 256 would wrap to 0, which means success. An error of
+// a command that cannot start has a string code such as "ENOENT" instead.
+function exitCodeFor(err) {
+  return Number.isInteger(err.code) && err.code >= 1 && err.code <= 255 ? err.code : 1;
 }
 
 export function main(fn) {
   fn().catch((err) => {
     log.fail(err.message || String(err));
     if (process.env.DEBUG) console.error(err.stack);
-    process.exit(err.code || 1);
+    process.exit(exitCodeFor(err));
   });
 }

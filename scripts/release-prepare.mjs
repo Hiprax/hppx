@@ -17,7 +17,7 @@
 //   - All quality gates pass
 //
 // CHANGELOG convention used in this repo:
-//   ## vX.Y.Z — <Title> (<YYYY-MM-DD>)
+//   ## vX.Y.Z - <Title> (<YYYY-MM-DD>)
 //
 // If the CHANGELOG already contains a heading for the new version, it is
 // left untouched. Otherwise a placeholder heading is inserted at the top
@@ -33,9 +33,11 @@ import {
   usage,
   main,
   readPkg,
-  writePkg,
+  setPackageVersion,
   readChangelog,
   writeChangelog,
+  changelogStub,
+  insertChangelogStub,
   bumpVersion,
   today,
   escapeRegex,
@@ -65,7 +67,7 @@ main(async () => {
   const arg = args.find((a) => !a.startsWith("-"));
   if (!arg) {
     log.fail("Specify a bump type: patch | minor | major, or an explicit X.Y.Z version.");
-    usage(HELP);
+    usage(HELP, 1);
   }
 
   const skipChecks = args.includes("--skip-checks");
@@ -117,9 +119,10 @@ main(async () => {
 
   log.step(`Releasing ${c.bold(`${currentVersion} -> ${newVersion}`)}`);
 
-  pkg.version = newVersion;
-  await writePkg(pkg);
-  log.ok(`package.json bumped to ${newVersion}`);
+  await setPackageVersion(newVersion);
+  // npm normalizes the version it writes (01.2.3 becomes 1.2.3): use the written one below.
+  newVersion = (await readPkg()).json.version;
+  log.ok(`package.json and package-lock.json bumped to ${newVersion}`);
 
   const changelog = await readChangelog();
   if (changelog) {
@@ -127,20 +130,9 @@ main(async () => {
     if (headingRe.test(changelog)) {
       log.ok(`CHANGELOG already has a v${newVersion} heading; leaving untouched.`);
     } else {
-      const date = today();
-      const title = await ask(
-        `Title for the v${newVersion} CHANGELOG entry?`,
-        "Release",
-      );
-      const placeholder = `## v${newVersion} — ${title} (${date})\n\n_(fill in the changelog body before merging)_\n\n`;
-      const insertAfter = changelog.indexOf("\n", changelog.indexOf("# Changelog"));
-      if (insertAfter > -1) {
-        const updated =
-          changelog.slice(0, insertAfter + 1) + "\n" + placeholder + changelog.slice(insertAfter + 1);
-        await writeChangelog(updated);
-      } else {
-        await writeChangelog(`# Changelog\n\n${placeholder}${changelog}`);
-      }
+      const title = await ask(`Title for the v${newVersion} CHANGELOG entry?`, "Release");
+      const stub = changelogStub(newVersion, title, today());
+      await writeChangelog(insertChangelogStub(changelog, stub));
       log.ok(`CHANGELOG entry stub inserted for v${newVersion}. Edit before committing.`);
     }
   } else {
@@ -158,9 +150,7 @@ main(async () => {
 
   const ok = await confirm(`Push ${releaseBranch} to origin?`, true);
   if (!ok) {
-    log.warn(
-      `Branch ready locally. Push when you're ready: git push -u origin ${releaseBranch}`,
-    );
+    log.warn(`Branch ready locally. Push when you're ready: git push -u origin ${releaseBranch}`);
     return;
   }
 

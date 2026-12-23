@@ -6,6 +6,25 @@ A minor release with behavior changes: duplicates that were hidden by a nested s
 parameter, or by an object keyed by index, are now detected, reduced and reported like any other
 duplicate. No API changes.
 
+### Fixed
+
+- `npm run release:prepare` bumps `package-lock.json` together with `package.json`. It wrote only
+  `package.json`, so the release commit kept the previous version in both version fields of the
+  lockfile and nothing reported it. The script now lets `npm version` write both files, without a
+  commit or a tag (`scripts/_lib.mjs`, `setPackageVersion`; `scripts/release-prepare.mjs`).
+- The branch, sync and release scripts fail properly when a command cannot start, for example
+  because `git` is not installed. Such an error carries the string code `ENOENT`, which was passed
+  to `process.exit()`: on Node.js 18 the script ended with exit code 0, as if it had succeeded, and
+  newer versions printed an unrelated `ERR_INVALID_ARG_TYPE` stack trace after the real message.
+  Exit codes from 1 to 255 are still passed on; anything else is now 1 (`scripts/_lib.mjs`,
+  `exitCodeFor`).
+- The sync and release scripts no longer end as a success when a question gets no answer (Ctrl+C,
+  Ctrl+D, or no terminal): `release:prepare` could stop after the version bump with exit code 0.
+  They now say so and exit with 1 (`scripts/_lib.mjs`, `confirm`, `ask`).
+- `npm run release:prepare` without a version argument exits with 1 instead of 0, and
+  `scripts/verify.mjs` says which command could not start instead of failing without a reason
+  (`scripts/_lib.mjs`, `scripts/release-prepare.mjs`, `scripts/verify.mjs`).
+
 ### Build
 
 - Refreshed the development dependencies within their existing ranges (`npm audit fix`,
@@ -17,6 +36,14 @@ duplicate. No API changes.
   `package-lock.json`).
 - CI also runs on Node.js 26 (LTS since 2026-10-28); the Node.js 18, 20, 22 and 24 jobs stay
   (`.github/workflows/ci.yml`).
+- `npm run format` and `npm run format:check` now cover `.mjs` files. The scripts in `scripts/` were
+  linted but not covered by the format gate; the one file that had drifted,
+  `scripts/release-prepare.mjs`, is reformatted (`package.json`).
+- The CHANGELOG stub that `npm run release:prepare` inserts uses the current heading style
+  (`## vX.Y.Z - <Title> (<YYYY-MM-DD>)`, with a hyphen) and passes `npm run format:check`, which
+  rejected the two blank lines it used to leave below the stub. A missing `# Changelog` title is now
+  added; without one, the stub used to land after the first line of the file, inside the newest
+  section (`scripts/_lib.mjs`, `changelogStub`, `insertChangelogStub`).
 
 ## v0.5.0 - $-key-safe expansion, TypeScript 7 CommonJS types & array trimming (2026-09-28)
 

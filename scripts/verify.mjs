@@ -71,7 +71,7 @@ main(async () => {
         status: "FAIL",
         duration: dur,
         stdout: err.stdout || "",
-        stderr: err.stderr || "",
+        stderr: err.stderr ?? err.message, // a command that cannot start has no output
       });
     }
   }
