@@ -37,6 +37,9 @@ duplicate. No API changes.
   newer versions printed an unrelated `ERR_INVALID_ARG_TYPE` stack trace after the real message.
   Exit codes from 1 to 255 are still passed on; anything else is now 1 (`scripts/_lib.mjs`,
   `exitCodeFor`).
+- When a command that runs without showing its output ends a branch, sync or release script, the
+  script now says why: what the command wrote to its error output follows the line that names it
+  (`scripts/_lib.mjs`, `main`).
 - The sync and release scripts no longer end as a success when a question gets no answer (Ctrl+C,
   Ctrl+D, or no terminal): `release:prepare` could stop after the version bump with exit code 0.
   They now say so and exit with 1 (`scripts/_lib.mjs`, `confirm`, `ask`).
@@ -62,7 +65,9 @@ duplicate. No API changes.
   (`## vX.Y.Z - <Title> (<YYYY-MM-DD>)`, with a hyphen) and passes `npm run format:check`, which
   rejected the two blank lines it used to leave below the stub. A missing `# Changelog` title is now
   added; without one, the stub used to land after the first line of the file, inside the newest
-  section (`scripts/_lib.mjs`, `changelogStub`, `insertChangelogStub`).
+  section. The script now tells you to write the body before the pull request is merged, not
+  "before committing": it commits the stub itself (`scripts/_lib.mjs`, `changelogStub`,
+  `insertChangelogStub`; `scripts/release-prepare.mjs`).
 
 ### Tests
 
@@ -92,6 +97,9 @@ duplicate. No API changes.
   kept. The case `a=1` with `a.__proto__` in the collision tests expects `["1", {}]` under `combine`
   instead of `{}`. Comments that described the old rule are rewritten
   (`tests/hppx.edgecases.test.ts`, `tests/hppx.key-collision.test.ts`).
+- New `tests/scripts.release.test.ts`: the shared code of the release scripts, run in a temporary
+  project. It covers the CHANGELOG stub and where it goes, the version bump of both manifests, the
+  exit code and the error output of a failed script, and questions that get no answer.
 - Test comments name the code they refer to instead of line numbers in `src/index.ts`, which had
   drifted (`hppx`, `hppx.edgecases`, `hppx.whitelist-semantics`, `hppx.coverage` and
   `hppx.security` in `tests/`).

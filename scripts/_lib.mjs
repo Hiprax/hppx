@@ -213,6 +213,9 @@ function exitCodeFor(err) {
 export function main(fn) {
   fn().catch((err) => {
     log.fail(err.message || String(err));
+    // A silent command showed none of its output: say why it failed.
+    const reason = String(err.stderr ?? "").trim();
+    if (reason) console.error(reason);
     if (process.env.DEBUG) console.error(err.stack);
     process.exit(exitCodeFor(err));
   });

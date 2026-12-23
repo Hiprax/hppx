@@ -127,6 +127,12 @@ describe("scripts/_lib.mjs: CHANGELOG stub of a new release", () => {
     },
   );
 
+  it("recognizes a title with blanks at its end, and adds no second one", () => {
+    expect(insert(`# Changelog \t\n\n${RELEASES}`)).toBe(
+      `# Changelog \t\n\n${STUB}\n\n${RELEASES}`,
+    );
+  });
+
   it("keeps text before and after the title, and the indentation of the line it lands above", () => {
     expect(insert("<!-- note -->\n\n# Changelog\n\n    indented\n\n" + RELEASES)).toBe(
       `<!-- note -->\n\n# Changelog\n\n${STUB}\n\n    indented\n\n${RELEASES}`,
@@ -305,6 +311,23 @@ describe("scripts/_lib.mjs: exit code of a failed script", () => {
     );
     expect(child.status).toBe(1);
     expect(child.stderr).toMatch(/^x .*hppx-no-such-command.*\n$/);
+  });
+
+  // A silent command shows none of its output, so main() has to pass on why it failed.
+  it.each([
+    ["with what it wrote to stderr", "\nreason 1\n  reason 2\n\n", "reason 1\n  reason 2\n"],
+    ["and adds no empty line when it wrote nothing", "", ""],
+    ["and adds no empty line when it wrote only line breaks", "\n\n", ""],
+  ])("names the silent command that failed, %s", (_name, written, reason) => {
+    const code = `process.stderr.write(${JSON.stringify(written)}); process.exitCode = 3`;
+    const child = runChild(
+      `lib.main(() => lib.run(process.execPath, ["-e", ${JSON.stringify(code)}], { silent: true }));`,
+    );
+    expect(child).toEqual({
+      status: 3,
+      stdout: "",
+      stderr: `x Command failed (3): ${process.execPath} -e ${code}\n${reason}`,
+    });
   });
 
   it("names the command when npm cannot start under `npm run verify`", () => {

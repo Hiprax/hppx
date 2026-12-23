@@ -20,8 +20,8 @@
 //   ## vX.Y.Z - <Title> (<YYYY-MM-DD>)
 //
 // If the CHANGELOG already contains a heading for the new version, it is
-// left untouched. Otherwise a placeholder heading is inserted at the top
-// and the script reminds you to fill in a title before committing.
+// left untouched. Otherwise the script asks for a title and inserts a stub at
+// the top; write its body on the release branch before merging the PR.
 
 import {
   run,
@@ -133,7 +133,7 @@ main(async () => {
       const title = await ask(`Title for the v${newVersion} CHANGELOG entry?`, "Release");
       const stub = changelogStub(newVersion, title, today());
       await writeChangelog(insertChangelogStub(changelog, stub));
-      log.ok(`CHANGELOG entry stub inserted for v${newVersion}. Edit before committing.`);
+      log.ok(`CHANGELOG stub inserted for v${newVersion}. Write its body before merging the PR.`);
     }
   } else {
     log.warn("No CHANGELOG.md found. Skipping CHANGELOG promotion.");
