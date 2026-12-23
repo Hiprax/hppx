@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.6.0 - Hidden duplicates reported, safer callbacks & toolchain refresh (2026-12-23)
+
+A minor release with behavior changes: duplicates that were hidden by a nested spelling of the same
+parameter, or by an object keyed by index, are now detected, reduced and reported like any other
+duplicate. No API changes.
+
+### Build
+
+- Refreshed the development dependencies within their existing ranges (`npm audit fix`,
+  `npm update`): `npm audit` goes from 31 reported vulnerabilities (2 critical, 1 high, 28 moderate)
+  to 0. The `overrides` now resolve `glob` to 14.x everywhere and keep `test-exclude` on 7.x, with
+  `glob` 14 and `minimatch` 11, because the toolchain must keep running on Node.js 18. Only versions
+  published at least 7 days before the refresh were taken. Development-only: hppx still has no
+  runtime dependencies, and the refresh by itself does not change the built files (`package.json`,
+  `package-lock.json`).
+- CI also runs on Node.js 26 (LTS since 2026-10-28); the Node.js 18, 20, 22 and 24 jobs stay
+  (`.github/workflows/ci.yml`).
+
 ## v0.5.0 - $-key-safe expansion, TypeScript 7 CommonJS types & array trimming (2026-09-28)
 
 A minor release with two behavior changes: key expansion no longer creates `$`-prefixed keys (a

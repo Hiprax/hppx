@@ -1,6 +1,6 @@
 {
   "name": "hppx",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Superior HTTP Parameter Pollution protection middleware with modern TypeScript, robust sanitizer, and extensive tests.",
   "license": "MIT",
   "author": "Hiprax",
@@ -101,8 +101,11 @@
     "@babel/core": "^7.29.7",
     "esbuild": "^0.28.1",
     "test-exclude": {
-      "glob": "^13.0.6"
-    }
+      ".": "^7.0.2",
+      "glob": "^14.0.6",
+      "minimatch": "^11.0.8"
+    },
+    "glob": "^14.0.6"
   },
   "allowScripts": {
     "@parcel/watcher": false,
