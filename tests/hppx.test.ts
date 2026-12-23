@@ -13,16 +13,16 @@ function buildApp(opts?: Parameters<typeof hppx>[0]) {
   if (!opts) app.use(hppx(testOpts));
   else app.use(hppx(testOpts));
 
-  const includeQuery = opts?.sources ? opts.sources.includes("query" as any) : true;
   const includeBody = opts?.sources ? opts.sources.includes("body" as any) : true;
   const includeBodyPolluted = includeBody && opts?.sources === undefined;
 
   const handler = (req: any, res: any) => {
     const base: any = {
       query: req.query || {},
+      // No fallback: when hppx did not set the property, the answer does not contain it.
+      queryPolluted: req.queryPolluted,
       body: req.body || {},
     };
-    if (includeQuery) base.queryPolluted = req.queryPolluted || {};
     if (includeBodyPolluted) base.bodyPolluted = req.bodyPolluted || {};
     res.json(base);
   };
@@ -99,9 +99,10 @@ describe("hppx - query handling", () => {
     });
   });
 
-  it("checkQuery=false leaves arrays", async () => {
-    const app = buildApp({ sources: ["body", "params" as any] });
+  it("sources without query leaves arrays in req.query and sets no req.queryPolluted", async () => {
+    const app = buildApp({ sources: ["body", "params"] });
     const res = await request(app).get("/search?title=PhD&firstname=John&firstname=Alice&age=40");
+    expect(res.body).not.toHaveProperty("queryPolluted");
     expect(res.body).toEqual({
       query: { title: "PhD", firstname: ["John", "Alice"], age: "40" },
       body: {},
@@ -166,15 +167,19 @@ describe("hppx - body handling", () => {
     const app = express();
     app.use(hppx({ logPollution: false }));
     app.post("/search", (req, res) => {
+      // No fallbacks: a property that is not set is missing from the answer.
       res.json({
-        query: req.query || {},
-        queryPolluted: req.queryPolluted || {},
+        query: req.query,
+        queryPolluted: req.queryPolluted,
+        body: req.body,
+        bodyPolluted: req.bodyPolluted,
       });
     });
     const res = await request(app)
       .post("/search")
       .set("content-type", "application/x-www-form-urlencoded")
       .send("title=PhD&firstname=John&firstname=Alice&age=40");
+    // The query is processed as always; hppx makes up no body and no polluted tree for it.
     expect(res.body).toEqual({ query: {}, queryPolluted: {} });
   });
 

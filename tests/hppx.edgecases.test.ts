@@ -24,19 +24,44 @@ describe("hppx - strict, excludePaths, callbacks", () => {
     expect(r2.body).toEqual({ query: { x: ["1", "2"] } });
   });
 
-  test("onPollutionDetected & logger are called", async () => {
-    const calls: any[] = [];
+  /** Sends one repeated parameter; returns what the callback and the logger were given. */
+  async function reportDuplicate(logPollution: boolean) {
+    const consoleWarn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const infos: unknown[] = [];
+    const logged: unknown[] = [];
     const app = express();
     app.use(
       hppx({
-        onPollutionDetected: (_req, info) => calls.push({ type: "cb", info }),
-        logger: (err) => calls.push({ type: "log", err: String(err) }),
-        logPollution: false,
+        onPollutionDetected: (_req, info) => infos.push(info),
+        logger: (entry) => logged.push(entry),
+        logPollution,
       }),
     );
-    app.get("/b", (req, res) => res.json({}));
-    await request(app).get("/b?a=1&a=2");
-    expect(calls.some((c) => c.type === "cb")).toBe(true);
+    app.get("/b", (req, res) => res.json({ query: req.query }));
+
+    const res = await request(app).get("/b?a=1&a=2");
+
+    // Reporting does not change the answer, and a configured logger replaces the console.
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ query: { a: "2" } });
+    expect(consoleWarn).not.toHaveBeenCalled();
+    return { infos, logged };
+  }
+
+  test("onPollutionDetected & logger are called once each for a repeated parameter", async () => {
+    const { infos, logged } = await reportDuplicate(true);
+
+    expect(infos).toStrictEqual([{ source: "query", pollutedKeys: ["query.a"] }]);
+    expect(logged).toStrictEqual([
+      "[hppx] HTTP Parameter Pollution detected - 1 parameter(s) affected: query.a",
+    ]);
+  });
+
+  test("logPollution: false silences the pollution log line, not onPollutionDetected", async () => {
+    const { infos, logged } = await reportDuplicate(false);
+
+    expect(infos).toStrictEqual([{ source: "query", pollutedKeys: ["query.a"] }]);
+    expect(logged).toStrictEqual([]);
   });
 });
 
@@ -113,30 +138,40 @@ describe("hppx - content type handling", () => {
 });
 
 describe("hppx - limits and safety", () => {
-  test("maxDepth throws and passes error to next", async () => {
+  /** An app with one route behind `hppx(options)`, and an error handler that sends the message. */
+  function appWithLimits(options: Parameters<typeof hppx>[0]) {
+    const route = jest.fn();
     const app = express();
-    app.use(
-      hppx({
-        maxDepth: 2,
-        logger: () => {},
-        logPollution: false,
-      }),
-    );
-    app.get("/d", (req, res) => res.json({ ok: true }));
+    app.use(hppx({ logPollution: false, ...options }));
+    app.get("/limited", (_req, res) => {
+      route();
+      res.json({ ok: true });
+    });
+    // Answers with the status the error carries, else 500.
+    app.use((err: any, _req: any, res: any, _next: any) => {
+      res.status(err.status ?? err.statusCode ?? 500).json({ error: err.message });
+    });
+    return { app, route };
+  }
+
+  test("maxDepth throws and passes error to next", async () => {
+    const { app, route } = appWithLimits({ maxDepth: 2, logger: () => {} });
     const deep = "a.b.c.d".split(".").reduce((acc: any, k) => ({ [k]: acc }), "v");
-    const res = await request(app).get("/d").query(deep);
-    // The error should bubble to default handler -> 500
-    expect(res.status).toBeGreaterThanOrEqual(500);
+    const res = await request(app).get("/limited").query(deep);
+    // The request does not get to the route: the error handler gets the depth error.
+    expect(route).not.toHaveBeenCalled();
+    expect(res.status).toBe(500);
+    expect(res.body).toStrictEqual({ error: "Maximum object depth (2) exceeded" });
   });
 
   test("maxKeys throws on huge input", async () => {
-    const app = express();
-    app.use(hppx({ maxKeys: 5, logPollution: false }));
-    app.get("/e", (req, res) => res.json({ ok: true }));
+    const { app, route } = appWithLimits({ maxKeys: 5 });
     const q: Record<string, string> = {};
     for (let i = 0; i < 10; i++) q["k" + i] = String(i);
-    const res = await request(app).get("/e").query(q);
-    expect(res.status).toBeGreaterThanOrEqual(500);
+    const res = await request(app).get("/limited").query(q);
+    expect(route).not.toHaveBeenCalled();
+    expect(res.status).toBe(500);
+    expect(res.body).toStrictEqual({ error: "Maximum key count (5) exceeded" });
   });
 
   test("dangerous keys are stripped", async () => {

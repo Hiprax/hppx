@@ -119,6 +119,13 @@ duplicate. No API changes.
   section. The script now tells you to write the body before the pull request is merged, not
   "before committing": it commits the stub itself (`scripts/_lib.mjs`, `changelogStub`,
   `insertChangelogStub`; `scripts/release-prepare.mjs`).
+- `npm run check-dts` notices when `req.queryPolluted`, `req.bodyPolluted` or `req.paramsPolluted` is
+  missing from either built declaration file. Its CommonJS and ESM consumers each read one of the
+  three, and shared one TypeScript program, in which the declarations of one file made up for a gap in
+  the other. Both read all three now and are also compiled separately, and the check fails if a
+  separate program loads the other file. The shared program stays, because it reports where the two
+  files disagree about these properties. The declarations did not change
+  (`scripts/check-dts-consumers.mjs`).
 
 ### Tests
 
@@ -190,6 +197,32 @@ duplicate. No API changes.
   the result of `sanitize()`, which does not include that tree; it now reads `req.bodyPolluted`. Two
   tests are renamed after what they show and got a second key: an empty whitelist reduces every array,
   and one whitelist applies to the query and the body of the same request.
+- More performance tests check results and cache use, not only elapsed time
+  (`tests/hppx.performance.test.ts`). Two of the three tests written to flood the path cache used
+  names without a dot or a bracket, which never reach it, so nothing was evicted. All three now use
+  dotted names and count how often the cache is emptied, which pins its limit of 500 entries; names
+  first used after a flood are stored once and then only read. The whitelist cache is emptied once by
+  1,200 paths and still gives the right answers. Five tests that looked only at the time, at the number
+  of keys or at whether there was a result now compare the full result; the two about whitelists also
+  got a key that no entry covers. The elapsed-time limits are unchanged.
+- The test for `onPollutionDetected` and `logger` ran with `logPollution: false`, so the logger was
+  never called, and the test did not notice. There are two tests now: with logging on, both are called
+  once, with the exact report and the exact line; with `logPollution: false`, only the callback is. The
+  tests for `maxDepth` and `maxKeys` in the same file accepted any status from 500 up, so any crash
+  passed; they expect status 500, the exact limit message and a route that does not run
+  (`tests/hppx.edgecases.test.ts`).
+- The shared handler of the core tests filled in `{}` for a missing `req.queryPolluted`, so a request
+  without duplicates could not show that hppx sets that property at all. It now sends the property as
+  it is, and so does the test without a body parser, which also checks that no body is made up. The
+  test named after an option that does not exist (`checkQuery`) is named after `sources` and checks
+  that `req.queryPolluted` is absent (`tests/hppx.test.ts`).
+- The edge-runtime tests check behavior only (`tests/hppx.edgeruntime.test.ts`). One of them searched
+  the source for a single spelling of a `NODE_ENV` condition. In its place, a `logger` fails while
+  every read of `process.env` throws: `next(err)` gets the original error once, both lines are printed
+  exactly, and hppx does not read `process.env` on the way. The test without `process` now checks the
+  same two lines instead of any output that names hppx. The comment in
+  `tests/types/express-augment.test-d.ts` claimed that it protects the built declarations; it says now
+  that it checks the source.
 - New `tests/scripts.release.test.ts`: the shared code of the release scripts, run in a temporary
   project. It covers the CHANGELOG stub and where it goes, the version bump of both manifests, the
   exit code and the error output of a failed script, and questions that get no answer.
