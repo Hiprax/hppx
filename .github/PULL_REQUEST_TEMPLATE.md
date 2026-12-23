@@ -14,7 +14,7 @@
 ## Checklist
 
 - [ ] `npm run build` passes
-- [ ] `npm test` passes (all 185+ tests, coverage targets met)
+- [ ] `npm test` passes (all tests, coverage targets met)
 - [ ] `npm run lint` passes
 - [ ] `npm run typecheck` passes
 - [ ] `npm run check-dts` passes (dts symbol parity)

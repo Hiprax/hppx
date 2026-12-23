@@ -4,40 +4,43 @@
 
 A minor release with behavior changes: duplicates that were hidden by a nested spelling of the same
 parameter, or by an object keyed by index, are now detected, reduced and reported like any other
-duplicate. No API changes.
+duplicate. A failing `logger` or `onPollutionDetected` can no longer end the process, and three more
+invisible characters are rejected in keys. No API changes.
 
 ### Breaking
 
 - **A parameter that arrives both as a value and with nested keys is a duplicate.** One spelling
   assigns `a` a value and another nests keys under it (`?a=1&a.b=2`, in either order). The later
-  shape used to replace the earlier one without a signal, and a nested key between two plain
-  spellings (`?role=user&role[x]=1&role[]=admin`) hid that duplicate from `strict` mode, from
-  `keepFirst` and from every report. Both shapes are now combined in key order, like any other
-  duplicate: `strict` answers 400, `req.queryPolluted.a` is `["1", { b: "2" }]`, `keepFirst` gives
-  `"1"` and `combine` keeps the array. Nested keys that follow each other stay in one object. With
-  the default `keepLast`, the reduced value of flat keys (`a`, `a.b`, `a[b]`) stays what it was; it
-  can differ where such a conflict sits inside a nested object of the input (JSON bodies,
-  `sanitize()`) or where an empty array takes part. Whitelists and limits see the combined array:
-  `whitelist: ["a"]` restores `["1", { b: "2" }]` instead of `{ b: "2" }`, `whitelist: ["a.b"]` no
-  longer restores a duplicated `a.b` while `a` also has a value, `maxArrayLength` can cut the later
-  shape, the array counts as one level for `maxDepth`, and `maxKeys` also counts the nested keys that
-  a later value used to replace. There is no option to switch this off. **Migration:** send a
-  parameter either as a value or with nested keys, not both (`src/index.ts`, `openObject`,
-  `mergePlainInto`, `mergeExpandedValue`, `setInExpanded`).
-- **A long list in a query is a duplicate, as a short one already was.** The `extended` query parser
-  (`app.set("query parser", "extended")`, the default of Express 4) delivers up to 20 values of a
-  parameter as an array, which hppx reduces and reports. Current versions of that parser deliver
-  more than 20, whether the parameter is repeated or sent as an index list (`row[0]` to `row[20]`),
-  as an object keyed by index, and hppx passed that object on unreported. When the parser of the
-  query or of an urlencoded body delivers a nested object whose keys, once hppx has expanded them
-  and dropped the unwanted ones, are exactly `0` to `n-1` (at least two), hppx now reads it as the
-  array it stands for: `strict` answers 400, `mergeStrategy` reduces it, and `whitelist` restores an
-  array where the route used to get an object, with at most `maxArrayLength` values. The same goes
-  for such an object from a custom query parser. Top-level parameters named `0`, `1` and so on, JSON
-  bodies, `req.params` and `sanitize()` are not affected, and neither are the objects hppx itself
-  builds from dotted or bracketed names, nor objects inside an array, which is reported anyway.
-  There is no option to switch this off. **Migration:** name a parameter that is meant to hold a
-  list in `whitelist`, do not use `strict` on that route, and read the parameter as an array
+  shape used to replace the earlier one without a signal. Under the `simple` query parser, the
+  default of Express 5, a nested key between two plain spellings
+  (`?role=user&role[x]=1&role[]=admin`) hid that duplicate from `strict` mode, from `keepFirst` and
+  from every report. Both shapes are now combined in key order, like any other duplicate: `strict`
+  answers 400, `req.queryPolluted.a` is `["1", { b: "2" }]`, `keepFirst` gives `"1"` and `combine`
+  keeps the array. Nested keys that follow each other stay in one object. With the default
+  `keepLast`, the reduced value of flat keys (`a`, `a.b`, `a[b]`) stays what it was; it can differ
+  where such a conflict sits inside a nested object of the input (in a JSON body, in `sanitize()`,
+  or nested by an `extended` parser) or where an empty array takes part. Whitelists and limits see
+  the combined array: `whitelist: ["a"]` restores `["1", { b: "2" }]` instead of `{ b: "2" }`,
+  `whitelist: ["a.b"]` no longer restores a duplicated `a.b` while `a` also has a value,
+  `maxArrayLength` can cut the later shape, the array counts as one level for `maxDepth`, and
+  `maxKeys` also counts the nested keys that a later value used to replace. There is no option to
+  switch this off. **Migration:** send a parameter either as a value or with nested keys, not both
+  (`src/index.ts`, `openObject`, `mergePlainInto`, `mergeExpandedValue`, `setInExpanded`).
+- **A long list in a query is a duplicate, as a short one already was.** In current releases of
+  Express 5, the `extended` query parser (`app.set("query parser", "extended")`) delivers up to 20
+  values of a parameter as an array, which hppx reduces and reports. It delivers more than 20,
+  whether the parameter is repeated or sent as an index list (`row[0]` to `row[20]`), as an object
+  keyed by index, and hppx passed that object on unreported. Some Express 4 releases before 4.22.2
+  can do the same; 4.22.2 and later deliver an array. When the parser of the query or of an
+  urlencoded body delivers a nested object whose keys, once hppx has expanded them and dropped the
+  unwanted ones, are exactly `0` to `n-1` (at least two), hppx now reads it as the array it stands
+  for: `strict` answers 400, `mergeStrategy` reduces it, and `whitelist` restores an array where the
+  route used to get an object, with at most `maxArrayLength` values. The same goes for such an
+  object from a custom query parser. Top-level parameters named `0`, `1` and so on, JSON bodies,
+  `req.params` and `sanitize()` are not affected, and neither are the objects hppx itself builds
+  from dotted or bracketed names, nor objects inside an array, which is reported anyway. There is no
+  option to switch this off. **Migration:** name a parameter that is meant to hold a list in
+  `whitelist`, do not use `strict` on that route, and read the parameter as an array
   (`src/index.ts`, `listFromIndexKeys`, `expandObjectPaths`).
 
 ### Fixed
@@ -82,14 +85,15 @@ duplicate. No API changes.
 ### Security
 
 - Two ways to hide a repeated parameter behind an object keyed by index are closed. The `extended`
-  query parser and `express.urlencoded({ extended: true })` build such an object instead of an array
-  when a query repeats a parameter more than 20 times, and, in a query or an urlencoded body, when the
-  parameter also has a nested key; if hppx or the parser then dropped that key, only the repeats were
-  left. Both kinds of duplicate passed `strict`, were not reduced and were not reported. Some
-  combinations of repeats, index parameters and nested keys still arrive as an object that cannot be
-  told from ordinary parameters. Where `strict` has to catch every duplicate, use the `simple` query
-  parser (the default of Express 5) and `express.urlencoded({ extended: false })` (`src/index.ts`,
-  `listFromIndexKeys`).
+  query parser and `express.urlencoded({ extended: true })` can build such an object instead of an
+  array: in current releases of Express 5 and in some Express 4 releases before 4.22.2 when a query
+  repeats a parameter more than 20 times, and, in a query or an urlencoded body, when the parameter
+  also has a nested key; if hppx or the parser then dropped that key, only the repeats were left.
+  Both kinds of duplicate passed `strict`, were not reduced and were not reported. Some combinations
+  of repeats, index parameters and nested keys still arrive as an object that cannot be told from
+  ordinary parameters. Where `strict` has to catch every duplicate in a query or a form, use the
+  `simple` query parser (the default of Express 5) and `express.urlencoded({ extended: false })`; a
+  key that hppx drops can still go unreported (`src/index.ts`, `listFromIndexKeys`).
 - Keys that contain U+061C (Arabic letter mark), U+2028 (line separator) or U+2029 (paragraph
   separator) are dropped, like keys with any other control or bidirectional character. The first was
   the only character of Unicode's `Bidi_Control` set that hppx still accepted; the other two are read
@@ -97,6 +101,30 @@ duplicate. No API changes.
   not reported as pollution, and values are not checked. The zero-width space (U+200B) and the
   zero-width joiners (U+200C, U+200D) stay accepted, because real names use them (`src/index.ts`,
   `FORBIDDEN_KEY_CHARS`).
+
+### Documentation
+
+- README: an "Upgrading to 0.6.0" note, and FAQ 9 with both new rules: a table of what each merge
+  strategy, `req.queryPolluted` and `strict` give for a value plus nested keys, what that means for
+  `whitelist`, `maxDepth`, `maxArrayLength` and `maxKeys`, and when a list that arrives as an object is
+  read as an array. The protections table, the polluted-tree section, the `whitelist` option and
+  FAQ 6, 7 and 11 agree with it. FAQ 7 used to say that `req.*Polluted` never contains whitelisted
+  keys; it now says when it still does.
+- README, "What hppx Does NOT Protect Against": which duplicates stay undetected under the `extended`
+  query parser and `express.urlencoded({ extended: true })`, and the two parser settings that avoid it.
+- README, options: `onPollutionDetected` and `logger` are not awaited, and what happens when one of them
+  fails. Behavior that did not change but was not stated: a body whose top level is an array is not
+  processed, `excludePaths` is compared with a path relative to the mount point, `preserveNull: false`
+  does not reach arrays that `whitelist` restores, and a source replaced after the first `hppx()` is not
+  sanitized again.
+- README: the lists of rejected key characters name the Arabic letter mark and the line and paragraph
+  separators (FAQ 4, the protections table, Features).
+- README, corrected: an instance that finds a source already processed still applies its own `sources`,
+  `checkBodyContentType` and `excludePaths`, so restoring values in a JSON body needs
+  `checkBodyContentType: "any"` there too. `whitelist` does not restore a key inside a recorded array.
+  The warning for a request property that cannot be written is logged at most once per instance,
+  request and property. A key that is a single dot or bracket is accepted.
+- The pull request template no longer states a number of tests (`.github/PULL_REQUEST_TEMPLATE.md`).
 
 ### Build
 
@@ -129,6 +157,9 @@ duplicate. No API changes.
 
 ### Tests
 
+- 1135 tests in 18 suites, up from 372 in 14. The coverage floor in `jest.config.ts` rises to the
+  measured values: 100% of statements (was 99.77%) and 96.94% of branches (was 96.16%); functions and
+  lines stay at 100%.
 - New `tests/hppx.structural-conflict.test.ts`: a value and nested keys for one parameter, in every
   key order and merge strategy, through `sanitize()` and the middleware, with the reports, the
   `strict` answer and the requests that must still pass.
@@ -150,14 +181,14 @@ duplicate. No API changes.
   a whitelist never puts back, and the `maxDepth`, `maxKeys` and `maxArrayLength` limits, each with a
   request just inside the limit. A request over the depth or key limit reaches the error handler with
   `req.query` as it arrived.
-- New `tests/hppx.indexed-lists.test.ts`: lists of more than 20 values, and two repeats joined by a
-  nested key that is dropped, sent to real Express 5 apps with the `extended` query parser and
-  `express.urlencoded({ extended: true })`. They give the exact 400 answer under `strict`, the
-  documented value under every merge strategy, one report and one log line, and 21 repeats give what 20
-  give under each option tried. An object keyed by index from a custom query parser is a list as well.
-  The last part pins what stays an object: parameters named `0` and `1`, nested names, JSON bodies,
-  `req.params`, `sanitize()`, a single index and indexes that start at 1. The caller's objects are not
-  changed.
+- New `tests/hppx.indexed-lists.test.ts`: lists of more than 20 values in a query, and two repeats
+  joined by a nested key that is dropped, in a query and in an urlencoded body, sent to real Express
+  5 apps with the `extended` parsers. They give the exact 400 answer under `strict`, the documented
+  value under every merge strategy, one report and one log line, and 21 repeats give what 20 give
+  under each option tried. An object keyed by index from a custom query parser is a list as well.
+  Another part pins what stays an object: parameters named `0` and `1`, nested names, JSON bodies,
+  `req.params`, `sanitize()`, a single index and indexes that start at 1. The caller's objects are
+  not changed.
 - The pins for `{ a: 1, "a.b": 2 }` and the reverse order keep their inputs and `keepLast` results
   and now cover `keepFirst` and `combine`, the two strategies that show whether both shapes were
   kept. The case `a=1` with `a.__proto__` in the collision tests expects `["1", {}]` under `combine`
