@@ -1148,6 +1148,37 @@ function validateOptions(options: HppxOptions): void {
   }
 }
 
+/**
+ * Handles the promise a user callback may return, without waiting for it: an
+ * unhandled rejection ends a Node.js process by default. Only real promises
+ * are touched. Calling `then` on any other thenable could start it, as with a
+ * query builder that runs when it is awaited.
+ */
+function catchRejection(result: unknown, onRejected: (reason: unknown) => void): void {
+  // The tag, not `instanceof`: an async function returns the engine's own promise
+  // even where the global `Promise` was replaced.
+  if (Object.prototype.toString.call(result) === "[object Promise]") {
+    (result as Promise<unknown>).catch(onRejected);
+  }
+}
+
+/**
+ * Calls the configured `logger`. If it throws, or returns a promise that is
+ * rejected, `fallback` gets the reason, so what was logged is not lost and a
+ * failing logger cannot break the request or the process.
+ */
+function callLogger(
+  logger: (payload: unknown) => unknown,
+  payload: unknown,
+  fallback: (reason: unknown) => void,
+): void {
+  try {
+    catchRejection(logger(payload), fallback);
+  } catch (err) {
+    fallback(err);
+  }
+}
+
 export default function hppx(options: HppxOptions = {}) {
   // Validate options on middleware creation
   validateOptions(options);
@@ -1182,6 +1213,14 @@ export default function hppx(options: HppxOptions = {}) {
   );
   const activeExcludePaths: readonly string[] = Object.freeze([...excludePaths]);
 
+  // Every warning goes through here: to the logger, or to the console when there
+  // is none or it fails.
+  const notify = (message: string): void => {
+    const toConsole = () => console.warn(message);
+    if (logger) callLogger(logger, message, toConsole);
+    else toConsole();
+  };
+
   return function hppxMiddleware(req: any, res: any, next: ExpressLikeNext) {
     try {
       // Read req.path defensively. Some upstream middleware decorates `req`
@@ -1197,15 +1236,7 @@ export default function hppx(options: HppxOptions = {}) {
         const message = `[hppx] Failed to read req.path during exclusion check; proceeding without path-based exclusion. Underlying error: ${
           pathErr instanceof Error ? pathErr.message : String(pathErr)
         }`;
-        if (logger) {
-          try {
-            logger(message);
-          } catch (_) {
-            console.warn(message);
-          }
-        } else {
-          console.warn(message);
-        }
+        notify(message);
         pathForExclusion = undefined;
       }
       if (shouldExcludePath(pathForExclusion, activeExcludePaths)) return next();
@@ -1219,16 +1250,7 @@ export default function hppx(options: HppxOptions = {}) {
       const warn = (message: string) => {
         if (warned.has(message)) return;
         warned.add(message);
-        if (logger) {
-          try {
-            logger(message);
-          } catch (_) {
-            // Logger failed; surface via console as a last-resort signal.
-            console.warn(message);
-          }
-        } else {
-          console.warn(message);
-        }
+        notify(message);
       };
 
       for (const source of activeSources) {
@@ -1334,22 +1356,14 @@ export default function hppx(options: HppxOptions = {}) {
         // Log pollution detection if enabled
         if (logPollution) {
           const logMessage = `[hppx] HTTP Parameter Pollution detected - ${allPollutedKeys.length} parameter(s) affected: ${allPollutedKeys.join(", ")}`;
-          if (logger) {
-            try {
-              logger(logMessage);
-            } catch (_) {
-              // Fallback to console.warn if logger fails
-              console.warn(logMessage);
-            }
-          } else {
-            console.warn(logMessage);
-          }
+          notify(logMessage);
         }
 
         if (onPollutionDetected) {
-          try {
-            // Determine which sources had pollution
-            for (const source of activeSources) {
+          // Determine which sources had pollution. Each source has its own `try`: a
+          // callback that fails for one of them is still called for the next.
+          for (const source of activeSources) {
+            try {
               const pollutedKey = `${source}Polluted`;
               const pollutedData = req[pollutedKey];
               if (pollutedData && Object.keys(pollutedData).length > 0) {
@@ -1357,15 +1371,18 @@ export default function hppx(options: HppxOptions = {}) {
                   k.startsWith(`${source}.`),
                 );
                 if (sourcePollutedKeys.length > 0) {
-                  onPollutionDetected(req, {
+                  const result: unknown = onPollutionDetected(req, {
                     source: source,
                     pollutedKeys: sourcePollutedKeys,
                   });
+                  catchRejection(result, () => {
+                    /* ignore user callback errors */
+                  });
                 }
               }
+            } catch (_) {
+              /* ignore user callback errors */
             }
-          } catch (_) {
-            /* ignore user callback errors */
           }
         }
         if (strict && res && typeof res.status === "function") {
@@ -1387,9 +1404,7 @@ export default function hppx(options: HppxOptions = {}) {
       const error = err instanceof Error ? err : new Error(String(err));
 
       if (logger) {
-        try {
-          logger(error);
-        } catch (logErr) {
+        callLogger(logger, error, (logErr) => {
           // If custom logger fails, surface via console.error so the developer
           // sees their logger bug regardless of NODE_ENV. Using `process.env`
           // directly here would crash in edge runtimes (Cloudflare Workers,
@@ -1397,7 +1412,7 @@ export default function hppx(options: HppxOptions = {}) {
           // undefined or `process.env` may be a throwing Proxy.
           console.error("[hppx] Logger failed:", logErr);
           console.error("[hppx] Original error:", error);
-        }
+        });
       }
 
       // Pass error to next middleware for proper error handling

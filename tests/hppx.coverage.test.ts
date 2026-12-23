@@ -828,7 +828,7 @@ describe("hppx - Coverage for Edge Cases", () => {
 
   describe("Logger fallback paths via console.warn", () => {
     test("path-getter handler falls back to console.warn when configured logger throws", () => {
-      // Cover the inner catch in the req.path getter handler: when a logger is
+      // Covers `callLogger` for the req.path getter warning: when a logger is
       // configured AND the logger throws, hppx must surface the warning via
       // console.warn so the failure is not silenced.
       const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
@@ -863,7 +863,7 @@ describe("hppx - Coverage for Edge Cases", () => {
     });
 
     test("setReqPropertySafe-failure warn helper falls back to console.warn when logger throws", async () => {
-      // Cover the inner catch in the per-request `warn` helper: a frozen
+      // Covers `callLogger` for the per-request `warn` helper: a frozen
       // req.query forces setReqPropertySafe to call onFailure (the warn
       // helper). With a throwing logger configured, the helper must fall
       // through to console.warn.

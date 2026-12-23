@@ -42,6 +42,20 @@ duplicate. No API changes.
 
 ### Fixed
 
+- An `async` `logger` that fails can no longer end the process. hppx called it without handling the
+  promise it returned, so a rejection (a log service that is down, for example) was unhandled, which
+  ends a Node.js process by default: one polluted request was enough. A rejected promise now takes
+  the same way as a throw: a warning is printed with `console.warn`, and for a caught error both the
+  logger's failure and the original error go to `console.error`. This holds for everything hppx
+  logs. hppx does not wait for the promise, so a slow logger does not delay the request, and it
+  leaves any returned object that is not a real promise alone (`src/index.ts`, `callLogger`,
+  `catchRejection`).
+- An `onPollutionDetected` callback that fails no longer hides the next source. When it threw for the
+  query, it was not called for a polluted body in the same request, so that report was lost; now a
+  failure for one source does not affect the others. A rejected promise from an `async` callback is
+  ignored, as a throw always was, instead of ending the process as an unhandled rejection. hppx does
+  not wait for the callback, and `strict` still answers 400 when it fails
+  (`src/index.ts`, `hppx`, `catchRejection`).
 - `npm run release:prepare` bumps `package-lock.json` together with `package.json`. It wrote only
   `package.json`, so the release commit kept the previous version in both version fields of the
   lockfile and nothing reported it. The script now lets `npm version` write both files, without a
@@ -132,6 +146,13 @@ duplicate. No API changes.
   kept. The case `a=1` with `a.__proto__` in the collision tests expects `["1", {}]` under `combine`
   instead of `{}`. Comments that described the old rule are rewritten
   (`tests/hppx.edgecases.test.ts`, `tests/hppx.key-collision.test.ts`).
+- New `tests/hppx.callbacks.test.ts`: a `logger` that throws, that is `async` and throws, or that
+  returns a rejected promise of another realm, in each of the four places hppx logs from. The request
+  gets its normal answer, `next(err)` still receives the original error, and the console shows the
+  fallback exactly once. A logger that works leaves the console empty, a lazy thenable it returns is
+  never started, and a promise that never settles does not delay `next()`. The same kinds of
+  `onPollutionDetected` callback, with and without `strict`: one call per polluted source with the
+  exact report, the usual answer, and nothing printed.
 - New `tests/scripts.release.test.ts`: the shared code of the release scripts, run in a temporary
   project. It covers the CHANGELOG stub and where it goes, the version bump of both manifests, the
   exit code and the error output of a failed script, and questions that get no answer.
