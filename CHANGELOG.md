@@ -24,6 +24,21 @@ duplicate. No API changes.
   a later value used to replace. There is no option to switch this off. **Migration:** send a
   parameter either as a value or with nested keys, not both (`src/index.ts`, `openObject`,
   `mergePlainInto`, `mergeExpandedValue`, `setInExpanded`).
+- **A long list in a query is a duplicate, as a short one already was.** The `extended` query parser
+  (`app.set("query parser", "extended")`, the default of Express 4) delivers up to 20 values of a
+  parameter as an array, which hppx reduces and reports. Current versions of that parser deliver
+  more than 20, whether the parameter is repeated or sent as an index list (`row[0]` to `row[20]`),
+  as an object keyed by index, and hppx passed that object on unreported. When the parser of the
+  query or of an urlencoded body delivers a nested object whose keys, once hppx has expanded them
+  and dropped the unwanted ones, are exactly `0` to `n-1` (at least two), hppx now reads it as the
+  array it stands for: `strict` answers 400, `mergeStrategy` reduces it, and `whitelist` restores an
+  array where the route used to get an object, with at most `maxArrayLength` values. The same goes
+  for such an object from a custom query parser. Top-level parameters named `0`, `1` and so on, JSON
+  bodies, `req.params` and `sanitize()` are not affected, and neither are the objects hppx itself
+  builds from dotted or bracketed names, nor objects inside an array, which is reported anyway.
+  There is no option to switch this off. **Migration:** name a parameter that is meant to hold a
+  list in `whitelist`, do not use `strict` on that route, and read the parameter as an array
+  (`src/index.ts`, `listFromIndexKeys`, `expandObjectPaths`).
 
 ### Fixed
 
@@ -46,6 +61,18 @@ duplicate. No API changes.
 - `npm run release:prepare` without a version argument exits with 1 instead of 0, and
   `scripts/verify.mjs` says which command could not start instead of failing without a reason
   (`scripts/_lib.mjs`, `scripts/release-prepare.mjs`, `scripts/verify.mjs`).
+
+### Security
+
+- Two ways to hide a repeated parameter behind an object keyed by index are closed. The `extended`
+  query parser and `express.urlencoded({ extended: true })` build such an object instead of an array
+  when a query repeats a parameter more than 20 times, and, in a query or an urlencoded body, when the
+  parameter also has a nested key; if hppx or the parser then dropped that key, only the repeats were
+  left. Both kinds of duplicate passed `strict`, were not reduced and were not reported. Some
+  combinations of repeats, index parameters and nested keys still arrive as an object that cannot be
+  told from ordinary parameters. Where `strict` has to catch every duplicate, use the `simple` query
+  parser (the default of Express 5) and `express.urlencoded({ extended: false })` (`src/index.ts`,
+  `listFromIndexKeys`).
 
 ### Build
 
@@ -92,6 +119,14 @@ duplicate. No API changes.
   a whitelist never puts back, and the `maxDepth`, `maxKeys` and `maxArrayLength` limits, each with a
   request just inside the limit. A request over the depth or key limit reaches the error handler with
   `req.query` as it arrived.
+- New `tests/hppx.indexed-lists.test.ts`: lists of more than 20 values, and two repeats joined by a
+  nested key that is dropped, sent to real Express 5 apps with the `extended` query parser and
+  `express.urlencoded({ extended: true })`. They give the exact 400 answer under `strict`, the
+  documented value under every merge strategy, one report and one log line, and 21 repeats give what 20
+  give under each option tried. An object keyed by index from a custom query parser is a list as well.
+  The last part pins what stays an object: parameters named `0` and `1`, nested names, JSON bodies,
+  `req.params`, `sanitize()`, a single index and indexes that start at 1. The caller's objects are not
+  changed.
 - The pins for `{ a: 1, "a.b": 2 }` and the reverse order keep their inputs and `keepLast` results
   and now cover `keepFirst` and `combine`, the two strategies that show whether both shapes were
   kept. The case `a=1` with `a.__proto__` in the collision tests expects `["1", {}]` under `combine`

@@ -414,6 +414,44 @@ function hasOperatorSegment(segments: readonly string[]): boolean {
   return segments.some((segment) => segment.startsWith("$"));
 }
 
+/**
+ * Returns the array an expanded object stands for when its keys are exactly
+ * `"0"` to `"n-1"` (n at least 2), and the object itself otherwise.
+ *
+ * `qs` (Express's `extended` query parser and `express.urlencoded({ extended:
+ * true })`) delivers a repeated parameter as an object keyed by position, not as
+ * an array, when it is repeated more often than the parser's array limit, or
+ * when a nested key was sent for it as well. Left as it is, that object would
+ * hide the duplicate from `detectAndReduce`.
+ *
+ * It takes the EXPANDED object, because the keys hppx drops (`constructor`, a key
+ * with a control character, `x.$y`) are gone from it: judged by the raw keys, one
+ * such key would be enough to keep the object from being read as a list. An object
+ * with any other key stays an object: it can be ordinary index or nested
+ * parameters, and nothing in it tells them from a duplicate.
+ *
+ * The array is deliberately not recorded in `owned`: when other spellings of the
+ * same parameter are combined with it, it is treated like the array the parser
+ * delivers for fewer repeats.
+ */
+function listFromIndexKeys(expanded: Record<string, unknown>): unknown {
+  const keys = Object.keys(expanded);
+  if (keys.length < 2 || !keys.every((key, i) => key === String(i))) return expanded;
+  return keys.map((key) => expanded[key]);
+}
+
+/**
+ * Expands the dotted and bracketed keys of `obj`, at every level of plain
+ * objects, into a new nested object. Unwanted keys are dropped, duplicates are
+ * combined (`mergeExpandedValue`), `obj` is never changed.
+ *
+ * With `indexedLists`, a nested object that `obj` already holds becomes, when it
+ * is keyed by index, the array it stands for (`listFromIndexKeys`). Only for input
+ * that `qs` may have parsed: anywhere else such an object can be ordinary data. It
+ * never applies to `obj` itself, whose keys are parameter names, to objects this
+ * expansion creates from a dotted or bracketed key, or inside arrays, which are not
+ * expanded (they are reported as duplicates anyway).
+ */
 function expandObjectPaths(
   obj: Record<string, unknown>,
   maxKeyLength?: number,
@@ -421,6 +459,7 @@ function expandObjectPaths(
   currentDepth = 0,
   seen?: WeakSet<object>,
   owned: WeakSet<object> = new WeakSet<object>(),
+  indexedLists = false,
 ): Record<string, unknown> {
   if (currentDepth > maxDepth) {
     throw new Error(`Maximum object depth (${maxDepth}) exceeded`);
@@ -444,16 +483,19 @@ function expandObjectPaths(
       const value = obj[rawKey];
 
       // Recursively expand nested objects first
-      const expandedValue = isPlainObject(value)
-        ? expandObjectPaths(
-            value as Record<string, unknown>,
-            maxKeyLength,
-            maxDepth,
-            currentDepth + 1,
-            seenSet,
-            owned,
-          )
-        : value;
+      let expandedValue: unknown = value;
+      if (isPlainObject(value)) {
+        const expanded = expandObjectPaths(
+          value,
+          maxKeyLength,
+          maxDepth,
+          currentDepth + 1,
+          seenSet,
+          owned,
+          indexedLists,
+        );
+        expandedValue = indexedLists ? listFromIndexKeys(expanded) : expanded;
+      }
 
       if (segments && segments.length > 0) {
         setInExpanded(result, segments, expandedValue, owned);
@@ -1218,7 +1260,17 @@ export default function hppx(options: HppxOptions = {}) {
           // Preprocess: expand dotted and bracketed keys into nested objects. Only the
           // first pass expands: subsequent instances ignore maxDepth/maxKeyLength
           // (documented option precedence) and only restore their whitelist.
-          const expandedPart = expandObjectPaths(part, maxKeyLength, maxDepth);
+          // In the two sources `qs` may have parsed, the query and an urlencoded body,
+          // nested objects keyed by index are read as the lists they were.
+          const expandedPart = expandObjectPaths(
+            part,
+            maxKeyLength,
+            maxDepth,
+            0,
+            undefined,
+            undefined,
+            source === "query" || (source === "body" && isUrlEncodedContentType(req)),
+          );
 
           // First pass for this request part: reduce arrays and collect polluted
           const { cleaned, pollutedTree, pollutedKeys } = detectAndReduce(expandedPart, {
