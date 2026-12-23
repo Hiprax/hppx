@@ -4,30 +4,41 @@ import hppx, { sanitize } from "../src/index";
 
 describe("hppx - Coverage for Edge Cases", () => {
   describe("setReqPropertySafe edge cases", () => {
-    test("handles non-configurable and non-writable properties", async () => {
+    test("handles non-configurable and non-writable properties: req.query stays as sent, with one warning", async () => {
+      const consoleWarn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const route = jest.fn();
       const app = express();
-
-      // Create a request-like object with a frozen property
-      app.use((req: any, _res, next) => {
-        // Make a property non-configurable and non-writable
-        Object.defineProperty(req, "testProp", {
-          value: "original",
+      // Another middleware makes the parsed query read-only.
+      app.use((req, _res, next) => {
+        Object.defineProperty(req, "query", {
+          value: req.query,
           writable: false,
           configurable: false,
         });
         next();
       });
-
       app.use(hppx({ logPollution: false }));
-
-      app.get("/test", (req: any, res) => {
-        // The property should remain unchanged
-        res.json({ testProp: req.testProp });
+      app.get("/test", (req, res) => {
+        route();
+        res.json({ query: req.query, queryPolluted: req.queryPolluted });
       });
 
-      const res = await request(app).get("/test");
+      const res = await request(app).get("/test?a=1&a=2&b=3");
+
+      // The request goes on. hppx cannot replace the value, so the route still gets both
+      // values of `a`; the duplicate is recorded all the same.
       expect(res.status).toBe(200);
-      expect(res.body.testProp).toBe("original");
+      expect(route).toHaveBeenCalledTimes(1);
+      expect(res.body).toStrictEqual({
+        query: { a: ["1", "2"], b: "3" },
+        queryPolluted: { a: ["1", "2"] },
+      });
+      expect(consoleWarn.mock.calls).toEqual([
+        [
+          "[hppx] Could not write sanitized value to req.query: property is non-configurable and " +
+            "non-writable. The original (potentially polluted) value remains on req.query.",
+        ],
+      ]);
     });
 
     describe("assignment fallback when defineProperty fails", () => {
@@ -233,45 +244,60 @@ describe("hppx - Coverage for Edge Cases", () => {
     });
 
     test("handles logger that throws during error processing", async () => {
-      // Suppress console.error via jest.spyOn so no "[hppx] Logger failed"
-      // line leaks to stderr. Auto-restored by `restoreMocks: true`.
-      jest.spyOn(console, "error").mockImplementation(() => {});
-
-      const errors: any[] = [];
-      const throwingLogger = (err: any) => {
-        errors.push(err);
-        throw new Error("Logger exploded!");
-      };
-
+      const consoleError = jest.spyOn(console, "error").mockImplementation(() => {});
+      const consoleWarn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const loggerError = new Error("Logger exploded!");
+      const logged: unknown[] = [];
+      const forwarded: unknown[] = [];
+      const route = jest.fn();
       const app = express();
       app.use(
         hppx({
           maxDepth: 1,
-          logger: throwingLogger,
+          logger: (entry) => {
+            logged.push(entry);
+            throw loggerError;
+          },
         }),
       );
+      app.get("/test", (_req, res) => {
+        route();
+        res.json({ ok: true });
+      });
+      // Like Express's own handler: the status the error carries, else 500.
+      app.use((err: any, _req: any, res: any, _next: any) => {
+        forwarded.push(err);
+        res.status(err.status ?? err.statusCode ?? 500).json({ error: err.message });
+      });
 
-      app.get("/test", (req, res) => res.json({ ok: true }));
-
-      // Should handle logger error gracefully
       const res = await request(app).get("/test").query({ "a[b][c]": "value" });
 
-      // Request should still complete (error passed to Express)
-      expect(res.status).toBeGreaterThanOrEqual(400);
-      expect(errors.length).toBeGreaterThan(0);
+      // The client gets the answer for the depth error, not for the logger's own failure.
+      expect(res.status).toBe(500);
+      expect(res.body).toStrictEqual({ error: "Maximum object depth (1) exceeded" });
+      expect(route).not.toHaveBeenCalled();
+      // The logger was called once, with the very error that was forwarded.
+      expect(logged).toHaveLength(1);
+      expect(forwarded).toHaveLength(1);
+      expect(logged[0]).toBe(forwarded[0]);
+      // Neither failure is lost, and there is no other error or warning.
+      expect(consoleError.mock.calls).toEqual([
+        ["[hppx] Logger failed:", loggerError],
+        ["[hppx] Original error:", forwarded[0]],
+      ]);
+      expect(consoleWarn).not.toHaveBeenCalled();
     });
   });
 
   describe("Additional edge cases", () => {
-    test("handles empty pathParts array in whitelist check", () => {
-      const input = { a: [1, 2] };
-      const result = sanitize(input, {
-        whitelist: [],
-        mergeStrategy: "keepLast",
-      });
+    test("an empty whitelist reduces every array", () => {
+      const input = { a: [1, 2], b: { c: [3, 4] } };
 
-      // With no whitelist, arrays should be reduced
-      expect(result.a).toBe(2);
+      const result = sanitize(input, { whitelist: [], mergeStrategy: "keepLast" });
+
+      expect(result).toStrictEqual({ a: 2, b: { c: 4 } });
+      // Only the result is reduced, not the object that was passed in.
+      expect(input).toStrictEqual({ a: [1, 2], b: { c: [3, 4] } });
     });
 
     test("combines nested arrays correctly", () => {
@@ -762,35 +788,35 @@ describe("hppx - Coverage for Edge Cases", () => {
     });
   });
 
-  describe("Whitelist path cache effectiveness", () => {
-    test("cache hit on repeated path lookups across multiple sources", async () => {
+  describe("One whitelist for several sources", () => {
+    test("one whitelist applies to query and body of the same request", async () => {
       const app = express();
       app.use(express.urlencoded({ extended: true }));
-
-      // Single middleware with whitelist that processes both query and body
       app.use(hppx({ whitelist: ["x"], logPollution: false }));
       app.post("/test", (req, res) =>
         res.json({
           query: req.query,
-          queryPolluted: (req as any).queryPolluted || {},
+          queryPolluted: req.queryPolluted,
           body: req.body,
-          bodyPolluted: (req as any).bodyPolluted || {},
+          bodyPolluted: req.bodyPolluted,
         }),
       );
 
-      // Both query and body have the same whitelisted key "x"
+      // Both sources repeat the whitelisted `x` and a `y` that is not whitelisted.
       const res = await request(app)
-        .post("/test?x=1&x=2")
+        .post("/test?x=1&x=2&y=3&y=4")
         .set("content-type", "application/x-www-form-urlencoded")
-        .send("x=3&x=4");
+        .send("x=5&x=6&y=7&y=8");
 
       expect(res.status).toBe(200);
-      // Both should preserve arrays due to whitelist
-      expect(res.body.query.x).toEqual(["1", "2"]);
-      expect(res.body.body.x).toEqual(["3", "4"]);
-      // Pollution should be empty since x is whitelisted
-      expect(res.body.queryPolluted).toEqual({});
-      expect(res.body.bodyPolluted).toEqual({});
+      // In each source `x` keeps its array and leaves the polluted tree; `y` is reduced and
+      // stays there.
+      expect(res.body).toStrictEqual({
+        query: { x: ["1", "2"], y: "4" },
+        queryPolluted: { y: ["3", "4"] },
+        body: { x: ["5", "6"], y: "8" },
+        bodyPolluted: { y: ["7", "8"] },
+      });
     });
   });
 
@@ -984,21 +1010,23 @@ describe("hppx - Coverage for Edge Cases", () => {
     });
 
     test("polluted tree built from cloned input is itself acyclic", () => {
-      // A direct test of the detachment invariant: even when the input has a
-      // self-cycle that overlaps with a polluted (array) entry, the polluted
-      // tree captured by detectAndReduce must be JSON-serializable.
-      const outer: any = { x: 1 };
-      const polluted: any[] = ["a", "b"];
-      outer.dup = polluted;
-      // Inject a back-edge: array element references the outer object. The
-      // upfront clone breaks this cycle before processNode walks the cloned
-      // tree.
-      polluted.push(outer);
+      // The duplicate `dup` holds the object it belongs to, so the array that is recorded
+      // is part of a cycle. The copy hppx works on cuts that cycle off.
+      const root: any = { x: 1, dup: ["a", "b"] };
+      root.dup.push(root);
+      const req: any = { headers: {}, body: { root } };
+      const next = jest.fn();
 
-      const result: any = sanitize({ root: outer });
-      // No infinite loop and JSON.stringify succeeds (acyclic) — the polluted
-      // tree references only nodes inside the detached cloned tree.
-      expect(() => JSON.stringify(result)).not.toThrow();
+      hppx({ checkBodyContentType: "any", logPollution: false })(req, {}, next);
+
+      expect(next.mock.calls).toEqual([[]]);
+      // JSON.stringify throws on a cycle.
+      expect(JSON.stringify(req.bodyPolluted)).toBe('{"root":{"dup":["a","b",{"x":1,"dup":[]}]}}');
+      expect(req.bodyPolluted).toStrictEqual({ root: { dup: ["a", "b", { x: 1, dup: [] }] } });
+      // The cleaned body is finite too: the last value of `dup`, whose own list is empty.
+      expect(req.body).toStrictEqual({ root: { x: 1, dup: { x: 1, dup: undefined } } });
+      // The caller's own object still has its cycle.
+      expect(root.dup[2] === root).toBe(true);
     });
   });
 

@@ -170,6 +170,23 @@ duplicate. No API changes.
   failed write to a read-only request once per property and request, also when `sources` lists the
   query twice. `preserveNull: false` leaves `null` inside a whitelisted array alone, whichever
   instance restores it (`tests/hppx.edgecases.test.ts`).
+- Three tests that missed the failures they are named for are repaired (`tests/hppx.security.test.ts`).
+  The `__proto__` test now has such a key in its input, at the top level and in a nested object, and
+  checks that neither the prototype of the result nor `Object.prototype` changes. The test for circular
+  references puts a real cycle on `req.body`, through an object and through an array, and checks the
+  exact value the route gets. The depth limit test accepted any status from 500 up, so any crash
+  passed; it now expects status 500 with the depth error and a route that does not run, for nested
+  objects, for an array and for an object in an array, while the same requests pass at the limit. Two
+  things the old tests covered by accident have tests of their own: the middleware's default limit of
+  20 levels, and an object that is not plain, which `sanitize()` returns as it is.
+- Five more tests check what they are named for (`tests/hppx.coverage.test.ts`). The test for a
+  read-only property locked one that hppx never touches; it now locks `req.query`, and pins what the
+  route gets and the one warning that is printed. The test for a `logger` that throws on the error path
+  accepted any status from 400 up; it now expects status 500 with the depth error, one call of the
+  logger, and both failures on the console. The test for the polluted tree of a cyclic input looked at
+  the result of `sanitize()`, which does not include that tree; it now reads `req.bodyPolluted`. Two
+  tests are renamed after what they show and got a second key: an empty whitelist reduces every array,
+  and one whitelist applies to the query and the body of the same request.
 - New `tests/scripts.release.test.ts`: the shared code of the release scripts, run in a temporary
   project. It covers the CHANGELOG stub and where it goes, the version bump of both manifests, the
   exit code and the error output of a failed script, and questions that get no answer.
