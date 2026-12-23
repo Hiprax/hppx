@@ -75,6 +75,18 @@ duplicate. No API changes.
   the same values give when they are sent flat. A failure prints the seed and the input. An overlap
   of 12,000 levels with a conflict at each one ends in the depth error, never in a stack overflow,
   and 8,000 spellings of one parameter keep every value in order.
+- The same file sends real requests to real Express 5 apps, as a query string under the `simple` and
+  the `extended` parser, as an urlencoded body (`extended: false`) and as a JSON body
+  (`checkBodyContentType: "any"`): a value and nested keys for one parameter give the documented
+  `req.query` or `req.body`, polluted tree, callback and log line under every merge strategy, and the
+  exact 400 answer under `strict` without the route running. Nested keys alone pass `strict` and
+  report nothing.
+- The whitelist, stacking and limit effects of combining a value with nested keys are pinned through
+  the same Express app: what `whitelist: ["a"]` and `whitelist: ["a.b"]` restore, a later instance
+  that restores what an earlier one reduced, `trimValues` inside a restored array, blocked keys that
+  a whitelist never puts back, and the `maxDepth`, `maxKeys` and `maxArrayLength` limits, each with a
+  request just inside the limit. A request over the depth or key limit reaches the error handler with
+  `req.query` as it arrived.
 - The pins for `{ a: 1, "a.b": 2 }` and the reverse order keep their inputs and `keepLast` results
   and now cover `keepFirst` and `combine`, the two strategies that show whether both shapes were
   kept. The case `a=1` with `a.__proto__` in the collision tests expects `["1", {}]` under `combine`

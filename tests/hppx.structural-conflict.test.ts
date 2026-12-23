@@ -13,10 +13,17 @@
  * each other stay in one object. The reference is simple: nested input gives what
  * the same values give when they are sent flat, in the same order.
  *
+ * Most tests call `sanitize()` or the middleware with a plain request object. The
+ * last part sends real requests to real Express 5 apps: what the route, the log, the
+ * callback and the client see.
+ *
  * Duplicates of a plain value (`a` / `a[]`) are pinned in
  * `tests/hppx.key-collision.test.ts`.
  */
 import { inspect } from "node:util";
+import express from "express";
+import request from "supertest";
+import type { Test } from "supertest";
 import hppx, { sanitize } from "../src/index";
 import type { HppxOptions, MergeStrategy } from "../src/index";
 
@@ -894,5 +901,507 @@ describe("many spellings of one parameter", () => {
     expect(query).toStrictEqual({ a: expected });
     expect(polluted).toStrictEqual({ a: expected });
     expect(reported).toEqual([["query.a"]]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Real requests to real Express 5 apps
+// ---------------------------------------------------------------------------
+
+type QueryParser = "simple" | "extended";
+
+interface Report {
+  source: string;
+  pollutedKeys: string[];
+}
+
+/** Everything a route can see of the two sources; `null` where nothing is attached. */
+const received = (req: express.Request) => ({
+  query: req.query,
+  queryPolluted: req.queryPolluted ?? null,
+  body: (req.body as unknown) ?? null,
+  bodyPolluted: req.bodyPolluted ?? null,
+});
+
+/** What the route receives from a request without parameters. */
+const NOTHING_SENT = { query: {}, queryPolluted: {}, body: null, bodyPolluted: null };
+
+/**
+ * The body parsers, then hppx, then one route that answers with what it received, and
+ * an error handler that does the same with status 500. `beforeRoute` runs between hppx
+ * and the route. hppx logs where it does by default, with `console.warn`, which is
+ * replaced here (`restoreMocks` puts it back before the next test).
+ */
+function appWith(
+  opts: HppxOptions,
+  parser: QueryParser = "simple",
+  beforeRoute: express.RequestHandler[] = [],
+) {
+  const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+  const reported: Report[] = [];
+  const errors: unknown[] = [];
+  const onError: express.ErrorRequestHandler = (err, req, res, _next) => {
+    errors.push(err);
+    res.status(500).json(received(req));
+  };
+  const route = jest.fn((req: express.Request, res: express.Response) => {
+    res.json(received(req));
+  });
+  const app = express();
+  app.set("query parser", parser);
+  app.use(express.urlencoded({ extended: false }), express.json());
+  app.use(hppx({ onPollutionDetected: (_req, info) => reported.push(info), ...opts }));
+  app.all("/t", ...beforeRoute, route);
+  app.use(onError);
+  return { app, errors, reported, route, warn };
+}
+
+const logLine = (...keys: string[]): string =>
+  `[hppx] HTTP Parameter Pollution detected - ${keys.length} parameter(s) affected: ${keys.join(", ")}`;
+
+const rejection = (...pollutedParameters: string[]) => ({
+  error: "Bad Request",
+  message: "HTTP Parameter Pollution detected",
+  pollutedParameters,
+  code: "HPP_DETECTED",
+});
+
+/**
+ * One request as it is sent, and what each strategy leaves in the source. The value
+ * `combine` keeps is also what every strategy records in the polluted tree.
+ */
+interface SentConflict extends Record<MergeStrategy, Tree> {
+  sent: string;
+  parameter: string;
+}
+
+const valueThenNested = {
+  parameter: "a",
+  keepLast: { a: { b: "2" } },
+  keepFirst: { a: "1" },
+  combine: { a: ["1", { b: "2" }] },
+};
+const nestedThenValue = {
+  parameter: "a",
+  keepLast: { a: "1" },
+  keepFirst: { a: { b: "2" } },
+  combine: { a: [{ b: "2" }, "1"] },
+};
+const nestedBetweenValues = {
+  parameter: "role",
+  keepLast: { role: "admin" },
+  keepFirst: { role: "user" },
+  combine: { role: ["user", { x: "1" }, "admin"] },
+};
+
+interface Transport {
+  transport: string;
+  source: "query" | "body";
+  parser: QueryParser;
+  opts: HppxOptions;
+  send: (app: express.Express, sent: string) => Test;
+  conflicts: SentConflict[];
+  clean: { sent: string; value: Tree }[];
+}
+
+const transports: Transport[] = [
+  {
+    transport: "query string, simple parser (the default)",
+    source: "query",
+    parser: "simple",
+    opts: {},
+    send: (app, sent) => request(app).get(`/t?${sent}`),
+    conflicts: [
+      { sent: "a=1&a.b=2", ...valueThenNested },
+      { sent: "a.b=2&a=1", ...nestedThenValue },
+      { sent: "role=user&role[x]=1&role[]=admin", ...nestedBetweenValues },
+    ],
+    clean: [
+      { sent: "a.b=1&a.c=2", value: { a: { b: "1", c: "2" } } },
+      { sent: "user.name=x&user[role]=y", value: { user: { name: "x", role: "y" } } },
+    ],
+  },
+  {
+    transport: "query string, extended parser",
+    source: "query",
+    parser: "extended",
+    opts: {},
+    send: (app, sent) => request(app).get(`/t?${sent}`),
+    conflicts: [
+      { sent: "a=1&a.b=2", ...valueThenNested },
+      { sent: "a.b=2&a=1", ...nestedThenValue },
+      {
+        // This parser groups the two plain spellings itself, so the nested key is last.
+        sent: "role=user&role.x=1&role[]=admin",
+        parameter: "role",
+        keepLast: { role: { x: "1" } },
+        keepFirst: { role: "user" },
+        combine: { role: ["user", "admin", { x: "1" }] },
+      },
+    ],
+    clean: [
+      { sent: "a.b=1&a.c=2", value: { a: { b: "1", c: "2" } } },
+      { sent: "user.name=x&user[role]=y", value: { user: { name: "x", role: "y" } } },
+    ],
+  },
+  {
+    transport: "urlencoded body, extended: false",
+    source: "body",
+    parser: "simple",
+    opts: {},
+    send: (app, sent) => request(app).post("/t").type("form").send(sent),
+    conflicts: [
+      { sent: "a=1&a.b=2", ...valueThenNested },
+      { sent: "a.b=2&a=1", ...nestedThenValue },
+      { sent: "role=user&role[x]=1&role[]=admin", ...nestedBetweenValues },
+    ],
+    clean: [
+      { sent: "a.b=1&a.c=2", value: { a: { b: "1", c: "2" } } },
+      { sent: "user.name=x&user[role]=y", value: { user: { name: "x", role: "y" } } },
+    ],
+  },
+  {
+    transport: 'JSON body, checkBodyContentType: "any"',
+    source: "body",
+    parser: "simple",
+    opts: { checkBodyContentType: "any" },
+    send: (app, sent) => request(app).post("/t").type("json").send(sent),
+    conflicts: [
+      { sent: '{"a":"1","a.b":"2"}', ...valueThenNested },
+      { sent: '{"a.b":"2","a":"1"}', ...nestedThenValue },
+      { sent: '{"role":"user","role[x]":"1","role[]":"admin"}', ...nestedBetweenValues },
+    ],
+    clean: [
+      { sent: '{"a.b":"1","a.c":"2"}', value: { a: { b: "1", c: "2" } } },
+      { sent: '{"user.name":"x","user[role]":"y"}', value: { user: { name: "x", role: "y" } } },
+      { sent: '{"user":{"name":"x"},"user.role":"y"}', value: { user: { name: "x", role: "y" } } },
+    ],
+  },
+];
+
+describe.each(transports)(
+  "a value and nested keys through Express: $transport",
+  ({ source, parser, opts, send, conflicts, clean }) => {
+    describe.each(STRATEGIES)("%s", (mergeStrategy) => {
+      it.each(conflicts)(
+        "the route gets what the strategy keeps, and it is reported once: $sent",
+        async (conflict) => {
+          const { app, reported, route, warn } = appWith({ ...opts, mergeStrategy }, parser);
+          const res = await send(app, conflict.sent);
+          const key = `${source}.${conflict.parameter}`;
+          expect(res.status).toBe(200);
+          expect(res.body).toStrictEqual({
+            ...NOTHING_SENT,
+            [source]: conflict[mergeStrategy],
+            [`${source}Polluted`]: conflict.combine,
+          });
+          expect(route).toHaveBeenCalledTimes(1);
+          expect(reported).toStrictEqual([{ source, pollutedKeys: [key] }]);
+          expect(warn.mock.calls).toEqual([[logLine(key)]]);
+        },
+      );
+    });
+
+    it.each(conflicts)(
+      "strict answers 400, never runs the route, and still reports: $sent",
+      async ({ sent, parameter }) => {
+        const { app, reported, route, warn } = appWith({ ...opts, strict: true }, parser);
+        const res = await send(app, sent);
+        const key = `${source}.${parameter}`;
+        expect(res.status).toBe(400);
+        expect(res.body).toStrictEqual(rejection(key));
+        expect(route).not.toHaveBeenCalled();
+        expect(reported).toStrictEqual([{ source, pollutedKeys: [key] }]);
+        expect(warn.mock.calls).toEqual([[logLine(key)]]);
+      },
+    );
+
+    it.each(clean)(
+      "strict lets nested keys of one parameter pass, and nothing is reported: $sent",
+      async ({ sent, value }) => {
+        const { app, reported, route, warn } = appWith({ ...opts, strict: true }, parser);
+        const res = await send(app, sent);
+        expect(res.status).toBe(200);
+        expect(res.body).toStrictEqual({
+          ...NOTHING_SENT,
+          [source]: value,
+          [`${source}Polluted`]: {},
+        });
+        expect(route).toHaveBeenCalledTimes(1);
+        expect(reported).toEqual([]);
+        expect(warn).not.toHaveBeenCalled();
+      },
+    );
+  },
+);
+
+describe("a whitelist and the array that holds a value and nested keys", () => {
+  it('whitelist ["a"] restores both shapes, in order, and leaves the polluted tree empty', async () => {
+    const { app, reported, route, warn } = appWith({ whitelist: ["a"] });
+    const res = await request(app).get("/t?a=1&a.b=2");
+    expect(res.status).toBe(200);
+    expect(res.body).toStrictEqual({ ...NOTHING_SENT, query: { a: ["1", { b: "2" }] } });
+    expect(route).toHaveBeenCalledTimes(1);
+    // Nothing is withheld from the route, so only the log tells of the duplicate.
+    expect(reported).toEqual([]);
+    expect(warn.mock.calls).toEqual([[logLine("query.a")]]);
+  });
+
+  it('whitelist ["a"] keeps the data, it does not let the request pass strict', async () => {
+    const { app, reported, route, warn } = appWith({ whitelist: ["a"], strict: true });
+    const res = await request(app).get("/t?a=1&a.b=2");
+    expect(res.status).toBe(400);
+    expect(res.body).toStrictEqual(rejection("query.a"));
+    expect(route).not.toHaveBeenCalled();
+    expect(reported).toEqual([]);
+    expect(warn.mock.calls).toEqual([[logLine("query.a")]]);
+  });
+
+  it('whitelist ["a.b"] does not restore a duplicated a.b while a also has a value', async () => {
+    const { app, reported, route, warn } = appWith({ whitelist: ["a.b"] });
+    const res = await request(app).get("/t?a=1&a.b=2&a.b=3");
+    expect(res.status).toBe(200);
+    expect(res.body).toStrictEqual({
+      ...NOTHING_SENT,
+      query: { a: { b: "3" } },
+      queryPolluted: { a: ["1", { b: ["2", "3"] }] },
+    });
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(reported).toStrictEqual([{ source: "query", pollutedKeys: ["query.a.b", "query.a"] }]);
+    expect(warn.mock.calls).toEqual([[logLine("query.a.b", "query.a")]]);
+  });
+
+  it('whitelist ["a.b"] still restores a duplicated a.b when a has no value of its own', async () => {
+    const { app, reported, route, warn } = appWith({ whitelist: ["a.b"] });
+    const res = await request(app).get("/t?a.b=2&a.b=3");
+    expect(res.status).toBe(200);
+    expect(res.body).toStrictEqual({ ...NOTHING_SENT, query: { a: { b: ["2", "3"] } } });
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(reported).toEqual([]);
+    expect(warn.mock.calls).toEqual([[logLine("query.a.b")]]);
+  });
+
+  it("trimValues trims inside the restored array; the polluted tree keeps the original strings", async () => {
+    const { app, reported, route } = appWith({ whitelist: ["a"], trimValues: true });
+    const res = await request(app).get("/t?a=%201%20&a.b=%202%20&c=%203%20&c.d=%204%20");
+    expect(res.status).toBe(200);
+    expect(res.body).toStrictEqual({
+      ...NOTHING_SENT,
+      query: { a: ["1", { b: "2" }], c: { d: "4" } },
+      queryPolluted: { c: [" 3 ", { d: " 4 " }] },
+    });
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(reported).toStrictEqual([{ source: "query", pollutedKeys: ["query.a", "query.c"] }]);
+  });
+
+  it("a later instance restores both shapes after an earlier one reduced them, and reports nothing", async () => {
+    const between: string[] = [];
+    const reportedLater: Report[] = [];
+    const { app, reported, route, warn } = appWith({}, "simple", [
+      (req, _res, next) => {
+        // As text: the later instance changes these objects in place.
+        between.push(JSON.stringify(received(req)));
+        next();
+      },
+      hppx({ whitelist: ["a"], onPollutionDetected: (_req, info) => reportedLater.push(info) }),
+    ]);
+    const res = await request(app).get("/t?a=1&a.b=2");
+    expect(between.map((text) => JSON.parse(text) as unknown)).toStrictEqual([
+      { ...NOTHING_SENT, query: { a: { b: "2" } }, queryPolluted: { a: ["1", { b: "2" }] } },
+    ]);
+    expect(res.status).toBe(200);
+    expect(res.body).toStrictEqual({ ...NOTHING_SENT, query: { a: ["1", { b: "2" }] } });
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(reported).toStrictEqual([{ source: "query", pollutedKeys: ["query.a"] }]);
+    expect(reportedLater).toEqual([]);
+    expect(warn.mock.calls).toEqual([[logLine("query.a")]]);
+  });
+
+  const blockedCases: {
+    name: string;
+    source: "query" | "body";
+    send: (app: express.Express) => Test;
+    restored: unknown[];
+  }[] = [
+    {
+      name: "query string",
+      source: "query",
+      send: (app) =>
+        request(app).get("/t?a=1&a.__proto__.x=2&a.constructor.prototype.x=3&a.b=4&a.prototype=5"),
+      restored: ["1", { b: "4" }],
+    },
+    {
+      name: "JSON body",
+      source: "body",
+      send: (app) =>
+        request(app)
+          .post("/t")
+          .type("json")
+          .send(
+            '{"a":[{"__proto__":{"x":"1"},"b":"2"}],"a.c":{"constructor":{"prototype":{"x":"3"}},"d":"4"}}',
+          ),
+      restored: [{ b: "2" }, { c: { d: "4" } }],
+    },
+  ];
+
+  it.each(blockedCases)(
+    "never puts a blocked key back, not even one that is whitelisted: $name",
+    async ({ source, send, restored }) => {
+      const { app, route } = appWith({
+        whitelist: ["a", "__proto__", "constructor", "prototype"],
+        checkBodyContentType: "any",
+      });
+      const res = await send(app);
+      expect(res.status).toBe(200);
+      expect(res.body).toStrictEqual({
+        ...NOTHING_SENT,
+        [source]: { a: restored },
+        [`${source}Polluted`]: {},
+      });
+      // A replaced prototype does not show in JSON, so look at the objects themselves.
+      const parts = ((route.mock.calls[0]![0] as unknown as Tree)[source] as { a: unknown[] }).a;
+      expect(parts).toStrictEqual(restored);
+      for (const part of parts.filter(isTree)) {
+        expect(Object.getPrototypeOf(part)).toBe(Object.prototype);
+        expect(part.x).toBeUndefined();
+      }
+      expect(({} as Tree).x).toBeUndefined();
+    },
+  );
+});
+
+describe("limits see the array that holds a value and nested keys", () => {
+  const overLimit: { opts: HppxOptions; sent: string; arrived: Tree; message: string }[] = [
+    {
+      opts: { maxDepth: 1 },
+      sent: "a=1&a.b=2",
+      arrived: { a: "1", "a.b": "2" },
+      message: "Maximum object depth (1) exceeded",
+    },
+    {
+      opts: { maxDepth: 1 },
+      sent: "a.b=2&a=1",
+      arrived: { "a.b": "2", a: "1" },
+      message: "Maximum object depth (1) exceeded",
+    },
+    {
+      opts: { maxDepth: 2 },
+      sent: "x.a=1&x.a.b=2",
+      arrived: { "x.a": "1", "x.a.b": "2" },
+      message: "Maximum object depth (2) exceeded",
+    },
+    {
+      opts: { maxKeys: 2 },
+      sent: "a.b=1&a.c=2&a=3",
+      arrived: { "a.b": "1", "a.c": "2", a: "3" },
+      message: "Maximum key count (2) exceeded",
+    },
+  ];
+
+  it.each(overLimit)(
+    "$opts rejects $sent through the error handler and leaves req.query as it arrived",
+    async ({ opts, sent, arrived, message }) => {
+      const { app, errors, reported, route, warn } = appWith(opts);
+      const res = await request(app).get(`/t?${sent}`);
+      expect(res.status).toBe(500);
+      expect(res.body).toStrictEqual({ ...NOTHING_SENT, query: arrived, queryPolluted: null });
+      expect(errors).toHaveLength(1);
+      expect((errors[0] as Error).constructor).toBe(Error);
+      expect((errors[0] as Error).message).toBe(message);
+      expect(route).not.toHaveBeenCalled();
+      expect(reported).toEqual([]);
+      expect(warn).not.toHaveBeenCalled();
+    },
+  );
+
+  // Just inside the limits above: one step more room, or fewer nested keys or shapes.
+  // `maxArrayLength` never rejects a request, it cuts the array.
+  const withinLimit: {
+    opts: HppxOptions;
+    sent: string;
+    query: Tree;
+    polluted: Tree;
+    /** The reported key, if there is one. */
+    keys: string[];
+  }[] = [
+    {
+      opts: { maxDepth: 1 },
+      sent: "a.b=2",
+      query: { a: { b: "2" } },
+      polluted: {},
+      keys: [],
+    },
+    {
+      opts: { maxDepth: 2 },
+      sent: "a=1&a.b=2",
+      query: { a: { b: "2" } },
+      polluted: { a: ["1", { b: "2" }] },
+      keys: ["query.a"],
+    },
+    {
+      opts: { maxDepth: 2 },
+      sent: "x.a.b=2",
+      query: { x: { a: { b: "2" } } },
+      polluted: {},
+      keys: [],
+    },
+    {
+      opts: { maxDepth: 3 },
+      sent: "x.a=1&x.a.b=2",
+      query: { x: { a: { b: "2" } } },
+      polluted: { x: { a: ["1", { b: "2" }] } },
+      keys: ["query.x.a"],
+    },
+    {
+      opts: { maxKeys: 2 },
+      sent: "a=1&a.b=2",
+      query: { a: { b: "2" } },
+      polluted: { a: ["1", { b: "2" }] },
+      keys: ["query.a"],
+    },
+    {
+      opts: { maxKeys: 3 },
+      sent: "a.b=1&a.c=2&a=3",
+      query: { a: "3" },
+      polluted: { a: [{ b: "1", c: "2" }, "3"] },
+      keys: ["query.a"],
+    },
+    {
+      opts: { maxArrayLength: 2 },
+      sent: "a=1&a.b=2",
+      query: { a: { b: "2" } },
+      polluted: { a: ["1", { b: "2" }] },
+      keys: ["query.a"],
+    },
+    {
+      // Cut before the reduction, so even keepLast gets the first shape.
+      opts: { maxArrayLength: 1 },
+      sent: "a=1&a.b=2",
+      query: { a: "1" },
+      polluted: { a: ["1"] },
+      keys: ["query.a"],
+    },
+  ];
+
+  it.each(withinLimit)(
+    "$opts lets $sent reach the route, and reports it exactly when it holds a conflict",
+    async ({ opts, sent, query, polluted, keys }) => {
+      const { app, errors, reported, route, warn } = appWith(opts);
+      const res = await request(app).get(`/t?${sent}`);
+      expect(res.status).toBe(200);
+      expect(res.body).toStrictEqual({ ...NOTHING_SENT, query, queryPolluted: polluted });
+      expect(errors).toEqual([]);
+      expect(route).toHaveBeenCalledTimes(1);
+      expect(reported).toStrictEqual(keys.map((key) => ({ source: "query", pollutedKeys: [key] })));
+      expect(warn.mock.calls).toEqual(keys.map((key) => [logLine(key)]));
+    },
+  );
+
+  it("maxArrayLength: 1 cuts the later shape, but strict still rejects the request", async () => {
+    const { app, route } = appWith({ maxArrayLength: 1, strict: true });
+    const res = await request(app).get("/t?a=1&a.b=2");
+    expect(res.status).toBe(400);
+    expect(res.body).toStrictEqual(rejection("query.a"));
+    expect(route).not.toHaveBeenCalled();
   });
 });
