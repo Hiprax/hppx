@@ -65,10 +65,10 @@ function runNode(args: string[], env: Record<string, string> = {}, input = ""): 
 }
 
 /** Runs `body` in a child process with the library as `lib` and `input` on its standard input. */
-function runChild(body: string, input = ""): Outcome {
+function runChild(body: string, input = "", env: Record<string, string> = {}): Outcome {
   const libUrl = pathToFileURL(join(project, "scripts", "_lib.mjs")).href;
   const script = `import * as lib from ${JSON.stringify(libUrl)};\n${body}`;
-  return runNode(["--input-type=module", "-e", script], {}, input);
+  return runNode(["--input-type=module", "-e", script], env, input);
 }
 
 /** Evaluates the body of an async function in a child process and returns its result. */
@@ -101,9 +101,14 @@ function insert(changelog: string, stub = STUB): string {
 }
 
 describe("scripts/_lib.mjs: CHANGELOG stub of a new release", () => {
-  it.each(["1.3.0", "1.3.0-beta.1"])(
+  // release-prepare.mjs finds a section by these patterns. The awk pattern in release.yml
+  // leaves the dots of the version unescaped, so it accepts these headings as well.
+  it.each([
+    ["1.3.0", /^## v1\.3\.0( |$)/],
+    ["1.3.0-beta.1", /^## v1\.3\.0-beta\.1( |$)/],
+  ])(
     "writes the v%s heading with a hyphen, in the form the release workflow looks for",
-    (version) => {
+    (version, sectionHeading) => {
       const stub = evaluate<string>(
         `return lib.changelogStub(${JSON.stringify(version)}, "Next", "2026-02-03");`,
       );
@@ -111,8 +116,7 @@ describe("scripts/_lib.mjs: CHANGELOG stub of a new release", () => {
         `## v${version} - Next (2026-02-03)\n\n_(fill in the changelog body before merging)_`,
       );
       expect(stub).not.toContain("\u2014");
-      // release.yml (awk) and release-prepare.mjs find a section by this pattern.
-      expect(stub).toMatch(new RegExp(`^## v${version.replace(/\./g, "\\.")}( |$)`));
+      expect(stub).toMatch(sectionHeading);
     },
   );
 
@@ -319,9 +323,12 @@ describe("scripts/_lib.mjs: exit code of a failed script", () => {
     ["and adds no empty line when it wrote nothing", "", ""],
     ["and adds no empty line when it wrote only line breaks", "\n\n", ""],
   ])("names the silent command that failed, %s", (_name, written, reason) => {
-    const code = `process.stderr.write(${JSON.stringify(written)}); process.exitCode = 3`;
+    // The text travels in the environment: as data, it needs no quoting inside the code.
+    const code = "process.stderr.write(process.env.WRITTEN); process.exitCode = 3";
     const child = runChild(
-      `lib.main(() => lib.run(process.execPath, ["-e", ${JSON.stringify(code)}], { silent: true }));`,
+      `lib.main(() => lib.run(process.execPath, ["-e", "${code}"], { silent: true }));`,
+      "",
+      { WRITTEN: written },
     );
     expect(child).toEqual({
       status: 3,

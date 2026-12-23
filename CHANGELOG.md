@@ -261,6 +261,23 @@ invisible characters are rejected in keys. No API changes.
   drifted (`hppx`, `hppx.edgecases`, `hppx.whitelist-semantics`, `hppx.coverage` and
   `hppx.security` in `tests/`).
 
+### Verified
+
+- `npm run verify`: all 7 gates pass on Node 24.22.3, 18.20.8 and 26.15.1, each after a clean
+  `npm ci`; `npm test`: 1135/1135, also in random order (`--randomize`, seeds 1625062370 and
+  -980196620); `npm audit`: 0 vulnerabilities.
+- CodeQL 2.27.7 `security-and-quality` suite, run locally on the release tree: 0 results. `actionlint`
+  1.7.12 and `zizmor` 1.30.1 report no findings in the workflows.
+- TypeScript 7.0.2 compiles CommonJS (`.cts`, `.cjs`) and ESM consumers of the packed tarball with 0
+  errors.
+- The packed tarball in a project of its own with Express 5.3.0 and `qs` 6.17.2, through `require()` and
+  `import`, on the same three Node.js versions: with `strict` and the default query parser,
+  `?role=user&role[x]=1&role[]=admin` is answered with 400 and `["query.role"]`; under the `extended`
+  parser a parameter repeated 21 times is answered with 400, as 20 times is, and with `whitelist` and
+  without `strict` the route gets an array of 21 values; an `async` `logger` that fails leaves the
+  answer as it is, the warning is printed with `console.warn`, and the process exits normally. With
+  0.5.0 each of the three fails.
+
 ## v0.5.0 - $-key-safe expansion, TypeScript 7 CommonJS types & array trimming (2026-09-28)
 
 A minor release with two behavior changes: key expansion no longer creates `$`-prefixed keys (a
