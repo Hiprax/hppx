@@ -56,6 +56,9 @@ duplicate. No API changes.
   ignored, as a throw always was, instead of ending the process as an unhandled rejection. hppx does
   not wait for the callback, and `strict` still answers 400 when it fails
   (`src/index.ts`, `hppx`, `catchRejection`).
+- `onPollutionDetected` is called once per polluted source, as documented, also when `sources` lists
+  the same source twice. It used to be called once per entry, so an alert counted the same duplicate
+  twice (`src/index.ts`, `hppx`).
 - `npm run release:prepare` bumps `package-lock.json` together with `package.json`. It wrote only
   `package.json`, so the release commit kept the previous version in both version fields of the
   lockfile and nothing reported it. The script now lets `npm version` write both files, without a
@@ -159,7 +162,7 @@ duplicate. No API changes.
   fallback exactly once. A logger that works leaves the console empty, a lazy thenable it returns is
   never started, and a promise that never settles does not delay `next()`. The same kinds of
   `onPollutionDetected` callback, with and without `strict`: one call per polluted source with the
-  exact report, the usual answer, and nothing printed.
+  exact report, also when `sources` lists a source twice, the usual answer, and nothing printed.
 - Keys with U+061C, U+2028 or U+2029: each character at the start, in the middle and at the end of a
   key, through `sanitize()`, in nested, dotted and bracketed keys, inside arrays, and in real requests
   under the `simple` and the `extended` query parser. Values that contain them are kept, and so are

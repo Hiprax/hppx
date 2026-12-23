@@ -349,6 +349,26 @@ describe("onPollutionDetected", () => {
       expect(lines).toEqual([]);
     });
 
+    // The 400 answer names each parameter once here too.
+    test.each([{ name: "works", fail: () => undefined }, ...failures])(
+      "is called once per source, in order, when `sources` lists the query twice and it $name",
+      async ({ fail }) => {
+        const lines = recordConsole();
+        const onPollutionDetected = callbackThat(() => fail(new Error("down")));
+
+        expect(
+          await polluteTwoSources({
+            sources: ["query", "body", "query"],
+            strict,
+            onPollutionDetected,
+          }),
+        ).toEqual(answer);
+
+        expect(onPollutionDetected.mock.calls.map(([, info]) => info)).toEqual(reports);
+        expect(lines).toEqual([]);
+      },
+    );
+
     test("a lazy thenable that it returns is not started", async () => {
       const lines = recordConsole();
       const lazy = lazyThenable();

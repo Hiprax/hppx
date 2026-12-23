@@ -1364,9 +1364,10 @@ export default function hppx(options: HppxOptions = {}) {
         }
 
         if (onPollutionDetected) {
-          // Determine which sources had pollution. Each source has its own `try`: a
-          // callback that fails for one of them is still called for the next.
-          for (const source of activeSources) {
+          // Determine which sources had pollution. Each is reported once, also when
+          // `sources` lists it twice, and has its own `try`: a callback that fails for
+          // one of them is still called for the next.
+          for (const source of new Set(activeSources)) {
             try {
               const pollutedKey = `${source}Polluted`;
               const pollutedData = req[pollutedKey];
