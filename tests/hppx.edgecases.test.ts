@@ -197,7 +197,7 @@ describe("preserveNull behavior", () => {
       mergeStrategy: "keepLast",
       preserveNull: false,
     });
-    // keepLast picks null, then preserveNull: false converts to undefined
+    // preserveNull: false converts the null to undefined, then keepLast picks it
     expect(out.a).toBeUndefined();
   });
 
@@ -230,6 +230,80 @@ describe("preserveNull behavior", () => {
     // null should be stripped (converted to undefined, which is omitted from JSON)
     expect(res.body.body.a).toBeUndefined();
     expect(res.body.body.b).toBe("ok");
+  });
+
+  test.each([false, true])(
+    "preserveNull: false does not reach a whitelisted array (trimValues: %s)",
+    (trimValues) => {
+      const out = sanitize(
+        { a: ["x", null], b: ["y", null] },
+        { whitelist: ["a"], preserveNull: false, trimValues },
+      );
+      // `a` is restored with its null. In `b` the null becomes undefined, which is the
+      // last value, so `b` is reduced to it; the key itself stays.
+      expect(out).toStrictEqual({ a: ["x", null], b: undefined });
+    },
+  );
+
+  test("preserveNull: false does not reach an array that a later instance restores", () => {
+    const req: Record<string, unknown> = {
+      headers: {},
+      query: { a: ["x", null], b: ["y", null], c: ["z", null] },
+    };
+    const next = jest.fn();
+    const options = { preserveNull: false, logPollution: false };
+
+    hppx({ ...options, whitelist: ["a"] })(req, {}, next);
+    expect(req.query).toStrictEqual({ a: ["x", null], b: undefined, c: undefined });
+
+    hppx({ ...options, whitelist: ["b"] })(req, {}, next);
+    expect(req.query).toStrictEqual({ a: ["x", null], b: ["y", null], c: undefined });
+    expect(req.queryPolluted).toStrictEqual({ c: ["z", null] });
+    expect(next.mock.calls).toEqual([[], []]);
+  });
+});
+
+describe("warnings about a request that accepts no writes", () => {
+  test("an instance logs each failed write once per request, even when sources lists the query twice", () => {
+    // This request cannot hold the flag that marks a source as processed either. So the
+    // second "query" entry processes the query again, and the same two writes fail again.
+    const warnings = [
+      "[hppx] Could not write sanitized value to req.query: property is non-configurable and non-writable. The original (potentially polluted) value remains on req.query.",
+      "[hppx] Could not write sanitized value to req.queryPolluted: defineProperty failed.",
+    ];
+    const consoleWarn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const logged: unknown[] = [];
+    const middleware = hppx({
+      sources: ["query", "query"],
+      logPollution: false,
+      logger: (entry) => {
+        logged.push(entry);
+      },
+    });
+    const send = () => {
+      const req = Object.defineProperty({ headers: {} }, "query", {
+        value: { a: ["1", "2"] },
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+      const next = jest.fn();
+      middleware(Object.preventExtensions(req), {}, next);
+      return { next: next.mock.calls, req, keys: Reflect.ownKeys(req) };
+    };
+    const untouched = {
+      next: [[]],
+      req: { headers: {}, query: { a: ["1", "2"] } },
+      keys: ["headers", "query"],
+    };
+
+    expect(send()).toStrictEqual(untouched);
+    expect(logged).toEqual(warnings);
+
+    // The next request is another incident: it is logged again.
+    expect(send()).toStrictEqual(untouched);
+    expect(logged).toEqual([...warnings, ...warnings]);
+    expect(consoleWarn).not.toHaveBeenCalled();
   });
 });
 

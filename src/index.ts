@@ -123,6 +123,8 @@ function defineOwn(target: Record<string, unknown>, key: string, value: unknown)
 //   - C1 controls (U+0080..U+009F)
 //   - Unicode bidirectional control characters: U+200E/U+200F (LRM/RLM),
 //     U+202A..U+202E (LRE/RLE/PDF/LRO/RLO), U+2066..U+2069 (LRI/RLI/FSI/PDI)
+//   - U+061C (Arabic letter mark), which completes Unicode's `Bidi_Control` set
+//   - U+2028/U+2029 (line and paragraph separator): some tools read them as line breaks
 //   - U+FEFF (BOM / zero-width no-break space) — typically accidental in keys
 //     and used to bypass naive key-based logic.
 // Rejecting these prevents bypass of downstream key-based logic, log injection,
@@ -130,7 +132,7 @@ function defineOwn(target: Record<string, unknown>, key: string, value: unknown)
 // class contains no quantifiers, so it cannot trigger ReDoS.
 /* eslint-disable no-control-regex -- intentional: this regex must include control characters in order to reject them */
 const FORBIDDEN_KEY_CHARS =
-  /[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/;
+  /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u2028-\u202E\u2066-\u2069\uFEFF]/;
 /* eslint-enable no-control-regex */
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -142,8 +144,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function sanitizeKey(key: string, maxKeyLength?: number): string | null {
   /* istanbul ignore next */ if (typeof key !== "string") return null;
   if (BLOCKED_KEYS.has(key)) return null;
-  // Reject keys containing ASCII/Unicode control characters or bidirectional
-  // override characters. Subsumes the previous explicit NUL-byte check.
+  // Reject keys containing a control character, a bidirectional control character,
+  // a line or paragraph separator, or a BOM.
   if (FORBIDDEN_KEY_CHARS.test(key)) return null;
   // Prevent excessively long keys that could cause DoS
   /* istanbul ignore next -- defensive: callers always pass maxKeyLength explicitly */
@@ -177,9 +179,9 @@ const pathSegmentCache = new Map<string, string[]>();
  *
  *   1. Every key reaching this function has already passed `sanitizeKey`,
  *      which rejects truly hostile inputs — dangerous keys (`__proto__`,
- *      `prototype`, `constructor`), control characters, bidirectional
- *      override characters, dot/bracket-only patterns, and overly long
- *      strings. The remaining surface is benign syntactic noise.
+ *      `prototype`, `constructor`), the characters of `FORBIDDEN_KEY_CHARS`,
+ *      dot/bracket-only patterns, and overly long strings. The remaining
+ *      surface is benign syntactic noise.
  *
  *   2. Lenient parsing is acceptable defense-in-depth: even if an attacker
  *      crafts unusual bracket placement, every parsed segment is checked
@@ -894,19 +896,20 @@ function detectAndReduce(
   // === Detachment invariant ===
   //
   // The single upfront `safeDeepClone` enforces maxKeyLength / maxArrayLength /
-  // maxDepth and produces `cloned`, a tree fully detached from `input`:
+  // maxDepth and produces `cloned`, a tree detached from `input`:
   //
-  //   1. No reference inside `cloned` aliases back into the caller-owned input
-  //      tree. This holds because safeDeepClone walks plain objects and arrays
-  //      recursively and only re-emits primitives / freshly-created containers.
+  //   1. No array or plain object inside `cloned` is one of the caller's. This
+  //      holds because safeDeepClone walks plain objects and arrays recursively
+  //      and re-emits each as a freshly-created container. Any other value (a
+  //      primitive, but also a `Date` or a class instance) is passed on as it is.
   //   2. Cycles in `input` are broken by safeDeepClone's path-stack `WeakSet`
   //      (a node currently on the recursion stack is replaced with `{}` / `[]`
   //      on its second visit), so `cloned` is acyclic.
   //
   // processNode walks `cloned` (NOT `input`) and:
   //   - records `node` (a reference INTO `cloned`) into the polluted tree,
-  //     which is safe precisely because (1) guarantees no caller-owned data
-  //     is exposed via the polluted tree, and
+  //     which is safe precisely because (1) guarantees that the polluted tree
+  //     exposes none of the caller's arrays or plain objects, and
   //   - rebuilds the cleaned output as a fresh structure (objects via the
   //     `out` literal in this function; arrays via `Array.prototype.map`).
   //
@@ -943,9 +946,9 @@ function detectAndReduce(
         // consumers of those signals are not silently bypassed in combine mode.
         //
         // Per the detachment invariant above, `node` is part of `cloned` (NOT
-        // `input`); storing it in the polluted tree therefore cannot leak any
-        // caller-owned reference, and the polluted tree is itself acyclic
-        // because `cloned` is acyclic.
+        // `input`); storing it in the polluted tree therefore cannot leak one of
+        // the caller's arrays or plain objects, and the polluted tree is itself
+        // acyclic because `cloned` is acyclic.
         setIn(polluted, path, node);
         pollutedKeysSet.add(path.join("."));
       }
@@ -1244,8 +1247,9 @@ export default function hppx(options: HppxOptions = {}) {
       let anyPollutionDetected = false;
       const allPollutedKeys: string[] = [];
 
-      // Per-request, per-source warning de-dup: don't spam the logger if writes fail
-      // for both the cleaned source and the polluted-tree property on the same request.
+      // This instance logs each warning once per request. The same write can fail again
+      // when `sources` lists a source twice and the request cannot hold the processed
+      // flag: the source is then processed again.
       const warned = new Set<string>();
       const warn = (message: string) => {
         if (warned.has(message)) return;

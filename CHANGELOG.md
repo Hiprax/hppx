@@ -87,6 +87,13 @@ duplicate. No API changes.
   told from ordinary parameters. Where `strict` has to catch every duplicate, use the `simple` query
   parser (the default of Express 5) and `express.urlencoded({ extended: false })` (`src/index.ts`,
   `listFromIndexKeys`).
+- Keys that contain U+061C (Arabic letter mark), U+2028 (line separator) or U+2029 (paragraph
+  separator) are dropped, like keys with any other control or bidirectional character. The first was
+  the only character of Unicode's `Bidi_Control` set that hppx still accepted; the other two are read
+  as line breaks by some tools, so such a key could forge a line in a log. As before, a dropped key is
+  not reported as pollution, and values are not checked. The zero-width space (U+200B) and the
+  zero-width joiners (U+200C, U+200D) stay accepted, because real names use them (`src/index.ts`,
+  `FORBIDDEN_KEY_CHARS`).
 
 ### Build
 
@@ -153,6 +160,16 @@ duplicate. No API changes.
   never started, and a promise that never settles does not delay `next()`. The same kinds of
   `onPollutionDetected` callback, with and without `strict`: one call per polluted source with the
   exact report, the usual answer, and nothing printed.
+- Keys with U+061C, U+2028 or U+2029: each character at the start, in the middle and at the end of a
+  key, through `sanitize()`, in nested, dotted and bracketed keys, inside arrays, and in real requests
+  under the `simple` and the `extended` query parser. Values that contain them are kept, and so are
+  keys with the nearest accepted code points, the zero-width space or the zero-width joiners
+  (`tests/hppx.security.test.ts`).
+- Three behaviors that no test covered are pinned. `req.queryPolluted` holds copies of the arrays and
+  plain objects that were sent, at every level (`tests/hppx.security.test.ts`). An instance logs a
+  failed write to a read-only request once per property and request, also when `sources` lists the
+  query twice. `preserveNull: false` leaves `null` inside a whitelisted array alone, whichever
+  instance restores it (`tests/hppx.edgecases.test.ts`).
 - New `tests/scripts.release.test.ts`: the shared code of the release scripts, run in a temporary
   project. It covers the CHANGELOG stub and where it goes, the version bump of both manifests, the
   exit code and the error output of a failed script, and questions that get no answer.

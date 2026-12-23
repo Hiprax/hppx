@@ -249,6 +249,187 @@ describe("hppx - Security Features", () => {
         expect(cleaned[k]).toBe("v");
       }
     });
+
+    describe("Arabic letter mark, line separator and paragraph separator", () => {
+      // U+061C is the one character of Unicode's Bidi_Control set that the list above
+      // does not have. Some tools read U+2028 and U+2029 as a line break, so a key that
+      // holds one could forge a line in a log. All three are written as escapes, because
+      // nobody can see them in a source file.
+      const marks = [
+        { name: "ALM (U+061C)", ch: "\u061C" },
+        { name: "LINE SEPARATOR (U+2028)", ch: "\u2028" },
+        { name: "PARAGRAPH SEPARATOR (U+2029)", ch: "\u2029" },
+      ];
+      const keys = marks.flatMap(({ name, ch }) => [
+        { name, position: "start", key: `${ch}role` },
+        { name, position: "middle", key: `ro${ch}le` },
+        { name, position: "end", key: `role${ch}` },
+      ]);
+
+      test.each(keys)("sanitize() drops a key with $name at its $position", ({ key }) => {
+        const out = sanitize({ before: "1", [key]: ["user", "admin"], after: "2" });
+        // The exact object: the key is gone, not kept without the character.
+        expect(out).toStrictEqual({ before: "1", after: "2" });
+      });
+
+      test.each(keys)(
+        "a nested object and an object in an array lose a key with $name at its $position",
+        ({ key }) => {
+          const req: Record<string, unknown> = {
+            headers: {},
+            query: {
+              user: { id: "1", [key]: ["user", "admin"], deep: { [key]: "x", ok: "2" } },
+              items: [{ [key]: "x", ok: "3" }],
+              after: "4",
+            },
+          };
+          const next = jest.fn();
+          hppx({ logPollution: false })(req, {}, next);
+
+          expect(next.mock.calls).toEqual([[]]);
+          expect(req.query).toStrictEqual({
+            user: { id: "1", deep: { ok: "2" } },
+            items: { ok: "3" },
+            after: "4",
+          });
+          // Neither as an entry of its own nor inside the array that is reported.
+          expect(req.queryPolluted).toStrictEqual({ items: [{ ok: "3" }] });
+        },
+      );
+
+      test.each(keys)(
+        "a dotted or bracketed key is dropped as a whole when a segment has $name at its $position",
+        ({ key }) => {
+          const out = sanitize({
+            "user.id": "1",
+            [`user.${key}`]: "2",
+            [`${key}.name`]: "3",
+            [`list[${key}]`]: "4",
+            after: "5",
+          });
+          // No `list: {}` either: nothing of such a key is written.
+          expect(out).toStrictEqual({ user: { id: "1" }, after: "5" });
+        },
+      );
+
+      test.each(marks)("a value with $name is kept: only keys are checked", ({ ch }) => {
+        const out = sanitize({ a: `x${ch}y`, b: { c: `${ch}z` } });
+        expect(out).toStrictEqual({ a: `x${ch}y`, b: { c: `${ch}z` } });
+      });
+
+      describe.each(["simple", "extended"])("in a request, with the %s query parser", (parser) => {
+        test.each(keys)(
+          "a repeated key with $name at its $position reaches neither the route nor a report",
+          async ({ key }) => {
+            const sent = encodeURIComponent(key);
+            const answer = await getQuery(
+              parser,
+              `before=1&${sent}=user&x=1&x=2&${sent}=admin&after=2`,
+            );
+            // The duplicate `x` shows that this request is reported, and what the report holds.
+            expect(answer).toStrictEqual({
+              status: 200,
+              body: {
+                query: { before: "1", x: "2", after: "2" },
+                queryPolluted: { x: ["1", "2"] },
+              },
+              reports: [{ source: "query", pollutedKeys: ["query.x"] }],
+              logged: [
+                "[hppx] HTTP Parameter Pollution detected - 1 parameter(s) affected: query.x",
+              ],
+            });
+          },
+        );
+
+        test.each(marks)(
+          "strict lets a repeated key with $name pass, plain or nested: it is dropped first",
+          async ({ ch }) => {
+            const sent = encodeURIComponent(`ro${ch}le`);
+            const answer = await getQuery(
+              parser,
+              `${sent}=user&${sent}=admin&user[id]=1&user[${sent}]=a&user[${sent}]=b&after=2`,
+              { strict: true },
+            );
+            expect(answer).toStrictEqual({
+              status: 200,
+              body: { query: { user: { id: "1" }, after: "2" }, queryPolluted: {} },
+              reports: [],
+              logged: [],
+            });
+          },
+        );
+      });
+    });
+
+    describe("code points next to the changed ranges, and the zero-width space and joiners, stay accepted in keys", () => {
+      // The code points directly before and after U+061C and the range U+2028 to U+202E,
+      // and the zero-width space and joiners: names in several scripts need the joiners,
+      // so rejecting them would lose real keys.
+      const accepted = [
+        { name: "ARABIC SEMICOLON (U+061B)", ch: "\u061B" },
+        { name: "ARABIC END OF TEXT MARK (U+061D)", ch: "\u061D" },
+        { name: "HYPHENATION POINT (U+2027)", ch: "\u2027" },
+        { name: "NARROW NO-BREAK SPACE (U+202F)", ch: "\u202F" },
+        { name: "ZERO WIDTH SPACE (U+200B)", ch: "\u200B" },
+        { name: "ZERO WIDTH NON-JOINER (U+200C)", ch: "\u200C" },
+        { name: "ZERO WIDTH JOINER (U+200D)", ch: "\u200D" },
+      ];
+
+      test.each(accepted)("sanitize() keeps a key with $name in any position", ({ ch }) => {
+        const out = sanitize({
+          [`${ch}key`]: "1",
+          [`k${ch}ey`]: "2",
+          [`key${ch}`]: "3",
+          [`user.na${ch}me`]: "4",
+        });
+        expect(out).toStrictEqual({
+          [`${ch}key`]: "1",
+          [`k${ch}ey`]: "2",
+          [`key${ch}`]: "3",
+          user: { [`na${ch}me`]: "4" },
+        });
+      });
+
+      describe.each(["simple", "extended"])("in a request, with the %s query parser", (parser) => {
+        test.each(accepted)("a repeated key with $name is reduced and reported", async ({ ch }) => {
+          const key = `ro${ch}le`;
+          const sent = encodeURIComponent(key);
+          const answer = await getQuery(parser, `${sent}=user&${sent}=admin`);
+          expect(answer).toStrictEqual({
+            status: 200,
+            body: { query: { [key]: "admin" }, queryPolluted: { [key]: ["user", "admin"] } },
+            reports: [{ source: "query", pollutedKeys: [`query.${key}`] }],
+            logged: [
+              `[hppx] HTTP Parameter Pollution detected - 1 parameter(s) affected: query.${key}`,
+            ],
+          });
+        });
+      });
+    });
+
+    /** Sends `GET /t?<query>` as it is written, and returns all that hppx makes of it. */
+    async function getQuery(parser: string, query: string, options: HppxOptions = {}) {
+      const reports: unknown[] = [];
+      const logged: unknown[] = [];
+      const app = express();
+      app.set("query parser", parser);
+      app.use(
+        hppx({
+          onPollutionDetected: (_req, info) => {
+            reports.push(info);
+          },
+          logger: (entry) => {
+            logged.push(entry);
+          },
+          ...options,
+        }),
+      );
+      app.get("/t", (req, res) => {
+        res.json({ query: req.query, queryPolluted: req.queryPolluted });
+      });
+      const { status, body } = await request(app).get(`/t?${query}`);
+      return { status, body: body as unknown, reports, logged };
+    }
   });
 
   describe("Options validation", () => {
@@ -1334,6 +1515,52 @@ describe("hppx - Security Features", () => {
       expect(Object.getOwnPropertyDescriptor(req, "queryPolluted")!.enumerable).toBe(false);
       // And still absent from serialization
       expect(Object.keys(req)).not.toContain("queryPolluted");
+    });
+  });
+
+  describe("The polluted tree shares no array or plain object with the caller", () => {
+    // `req.queryPolluted` is the record of what was sent. If it held the caller's own
+    // arrays or objects, code that changes one of them would change the other as well.
+    const reported = [{ id: "1", tags: ["x", "y"], owner: { name: "z" } }, { id: "2" }];
+
+    /** Every array and object in `root`, `root` included. */
+    const objectsIn = (root: unknown): object[] =>
+      typeof root === "object" && root !== null
+        ? [root, ...Object.values(root).flatMap(objectsIn)]
+        : [];
+
+    test.each([
+      {
+        name: "an array of objects",
+        makeQuery: () => ({
+          a: [{ id: "1", tags: ["x", "y"], owner: { name: "z" } }, { id: "2" }],
+        }),
+      },
+      {
+        name: "an array hppx combined from two spellings",
+        makeQuery: () => ({
+          a: [{ id: "1", tags: ["x", "y"], owner: { name: "z" } }],
+          "a[]": [{ id: "2" }],
+        }),
+      },
+    ])("$name is copied at every level", ({ makeQuery }) => {
+      const sent = makeQuery();
+      const sentObjects = objectsIn(sent);
+      const req: Record<string, any> = { headers: {}, query: sent };
+      const next = jest.fn();
+      hppx({ logPollution: false })(req, {}, next);
+
+      expect(next.mock.calls).toEqual([[]]);
+      expect(req.queryPolluted).toStrictEqual({ a: reported });
+      expect(req.queryPolluted.a).not.toBe(sent.a);
+      expect(objectsIn(req.queryPolluted).filter((held) => sentObjects.includes(held))).toEqual([]);
+
+      const held = req.queryPolluted.a;
+      held[0].tags.push("changed");
+      held[0].owner.name = "changed";
+      held[1].id = "changed";
+      held.push("changed");
+      expect(sent).toStrictEqual(makeQuery());
     });
   });
 
