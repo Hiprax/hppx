@@ -24,19 +24,44 @@ describe("hppx - strict, excludePaths, callbacks", () => {
     expect(r2.body).toEqual({ query: { x: ["1", "2"] } });
   });
 
-  test("onPollutionDetected & logger are called", async () => {
-    const calls: any[] = [];
+  /** Sends one repeated parameter; returns what the callback and the logger were given. */
+  async function reportDuplicate(logPollution: boolean) {
+    const consoleWarn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const infos: unknown[] = [];
+    const logged: unknown[] = [];
     const app = express();
     app.use(
       hppx({
-        onPollutionDetected: (_req, info) => calls.push({ type: "cb", info }),
-        logger: (err) => calls.push({ type: "log", err: String(err) }),
-        logPollution: false,
+        onPollutionDetected: (_req, info) => infos.push(info),
+        logger: (entry) => logged.push(entry),
+        logPollution,
       }),
     );
-    app.get("/b", (req, res) => res.json({}));
-    await request(app).get("/b?a=1&a=2");
-    expect(calls.some((c) => c.type === "cb")).toBe(true);
+    app.get("/b", (req, res) => res.json({ query: req.query }));
+
+    const res = await request(app).get("/b?a=1&a=2");
+
+    // Reporting does not change the answer, and a configured logger replaces the console.
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ query: { a: "2" } });
+    expect(consoleWarn).not.toHaveBeenCalled();
+    return { infos, logged };
+  }
+
+  test("onPollutionDetected & logger are called once each for a repeated parameter", async () => {
+    const { infos, logged } = await reportDuplicate(true);
+
+    expect(infos).toStrictEqual([{ source: "query", pollutedKeys: ["query.a"] }]);
+    expect(logged).toStrictEqual([
+      "[hppx] HTTP Parameter Pollution detected - 1 parameter(s) affected: query.a",
+    ]);
+  });
+
+  test("logPollution: false silences the pollution log line, not onPollutionDetected", async () => {
+    const { infos, logged } = await reportDuplicate(false);
+
+    expect(infos).toStrictEqual([{ source: "query", pollutedKeys: ["query.a"] }]);
+    expect(logged).toStrictEqual([]);
   });
 });
 
@@ -113,30 +138,40 @@ describe("hppx - content type handling", () => {
 });
 
 describe("hppx - limits and safety", () => {
-  test("maxDepth throws and passes error to next", async () => {
+  /** An app with one route behind `hppx(options)`, and an error handler that sends the message. */
+  function appWithLimits(options: Parameters<typeof hppx>[0]) {
+    const route = jest.fn();
     const app = express();
-    app.use(
-      hppx({
-        maxDepth: 2,
-        logger: () => {},
-        logPollution: false,
-      }),
-    );
-    app.get("/d", (req, res) => res.json({ ok: true }));
+    app.use(hppx({ logPollution: false, ...options }));
+    app.get("/limited", (_req, res) => {
+      route();
+      res.json({ ok: true });
+    });
+    // Answers with the status the error carries, else 500.
+    app.use((err: any, _req: any, res: any, _next: any) => {
+      res.status(err.status ?? err.statusCode ?? 500).json({ error: err.message });
+    });
+    return { app, route };
+  }
+
+  test("maxDepth throws and passes error to next", async () => {
+    const { app, route } = appWithLimits({ maxDepth: 2, logger: () => {} });
     const deep = "a.b.c.d".split(".").reduce((acc: any, k) => ({ [k]: acc }), "v");
-    const res = await request(app).get("/d").query(deep);
-    // The error should bubble to default handler -> 500
-    expect(res.status).toBeGreaterThanOrEqual(500);
+    const res = await request(app).get("/limited").query(deep);
+    // The request does not get to the route: the error handler gets the depth error.
+    expect(route).not.toHaveBeenCalled();
+    expect(res.status).toBe(500);
+    expect(res.body).toStrictEqual({ error: "Maximum object depth (2) exceeded" });
   });
 
   test("maxKeys throws on huge input", async () => {
-    const app = express();
-    app.use(hppx({ maxKeys: 5, logPollution: false }));
-    app.get("/e", (req, res) => res.json({ ok: true }));
+    const { app, route } = appWithLimits({ maxKeys: 5 });
     const q: Record<string, string> = {};
     for (let i = 0; i < 10; i++) q["k" + i] = String(i);
-    const res = await request(app).get("/e").query(q);
-    expect(res.status).toBeGreaterThanOrEqual(500);
+    const res = await request(app).get("/limited").query(q);
+    expect(route).not.toHaveBeenCalled();
+    expect(res.status).toBe(500);
+    expect(res.body).toStrictEqual({ error: "Maximum key count (5) exceeded" });
   });
 
   test("dangerous keys are stripped", async () => {
@@ -197,7 +232,7 @@ describe("preserveNull behavior", () => {
       mergeStrategy: "keepLast",
       preserveNull: false,
     });
-    // keepLast picks null, then preserveNull: false converts to undefined
+    // preserveNull: false converts the null to undefined, then keepLast picks it
     expect(out.a).toBeUndefined();
   });
 
@@ -230,6 +265,80 @@ describe("preserveNull behavior", () => {
     // null should be stripped (converted to undefined, which is omitted from JSON)
     expect(res.body.body.a).toBeUndefined();
     expect(res.body.body.b).toBe("ok");
+  });
+
+  test.each([false, true])(
+    "preserveNull: false does not reach a whitelisted array (trimValues: %s)",
+    (trimValues) => {
+      const out = sanitize(
+        { a: ["x", null], b: ["y", null] },
+        { whitelist: ["a"], preserveNull: false, trimValues },
+      );
+      // `a` is restored with its null. In `b` the null becomes undefined, which is the
+      // last value, so `b` is reduced to it; the key itself stays.
+      expect(out).toStrictEqual({ a: ["x", null], b: undefined });
+    },
+  );
+
+  test("preserveNull: false does not reach an array that a later instance restores", () => {
+    const req: Record<string, unknown> = {
+      headers: {},
+      query: { a: ["x", null], b: ["y", null], c: ["z", null] },
+    };
+    const next = jest.fn();
+    const options = { preserveNull: false, logPollution: false };
+
+    hppx({ ...options, whitelist: ["a"] })(req, {}, next);
+    expect(req.query).toStrictEqual({ a: ["x", null], b: undefined, c: undefined });
+
+    hppx({ ...options, whitelist: ["b"] })(req, {}, next);
+    expect(req.query).toStrictEqual({ a: ["x", null], b: ["y", null], c: undefined });
+    expect(req.queryPolluted).toStrictEqual({ c: ["z", null] });
+    expect(next.mock.calls).toEqual([[], []]);
+  });
+});
+
+describe("warnings about a request that accepts no writes", () => {
+  test("an instance logs each failed write once per request, even when sources lists the query twice", () => {
+    // This request cannot hold the flag that marks a source as processed either. So the
+    // second "query" entry processes the query again, and the same two writes fail again.
+    const warnings = [
+      "[hppx] Could not write sanitized value to req.query: property is non-configurable and non-writable. The original (potentially polluted) value remains on req.query.",
+      "[hppx] Could not write sanitized value to req.queryPolluted: defineProperty failed.",
+    ];
+    const consoleWarn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const logged: unknown[] = [];
+    const middleware = hppx({
+      sources: ["query", "query"],
+      logPollution: false,
+      logger: (entry) => {
+        logged.push(entry);
+      },
+    });
+    const send = () => {
+      const req = Object.defineProperty({ headers: {} }, "query", {
+        value: { a: ["1", "2"] },
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+      const next = jest.fn();
+      middleware(Object.preventExtensions(req), {}, next);
+      return { next: next.mock.calls, req, keys: Reflect.ownKeys(req) };
+    };
+    const untouched = {
+      next: [[]],
+      req: { headers: {}, query: { a: ["1", "2"] } },
+      keys: ["headers", "query"],
+    };
+
+    expect(send()).toStrictEqual(untouched);
+    expect(logged).toEqual(warnings);
+
+    // The next request is another incident: it is logged again.
+    expect(send()).toStrictEqual(untouched);
+    expect(logged).toEqual([...warnings, ...warnings]);
+    expect(consoleWarn).not.toHaveBeenCalled();
   });
 });
 
@@ -284,36 +393,47 @@ describe("empty-array characterization — current intended behavior (C2)", () =
   });
 });
 
-describe("scalar–dotted key collision — current intended behavior (C3)", () => {
+describe("a scalar and a dotted key for one parameter are a duplicate (C3)", () => {
   // Pins: expandObjectPaths processes keys in JavaScript object insertion order.
-  // When a scalar key and a dotted key share a path prefix ('a' and 'a.b'), the
-  // conflict is structural (exactly one side is a plain object) and the
-  // LAST-processed key wins by overwriting. Same-leaf duplicates ('a' and 'a[]',
-  // 'a.b' and 'a[b]') are different: they are combined and detected as pollution
-  // while the earlier value is still in place, see tests/hppx.key-collision.test.ts.
-  // A value that a structural conflict has already overwritten is gone, so a later
-  // spelling of the same leaf is not combined with it. Do NOT change
-  // expandObjectPaths or its write helpers to alter this structural ordering.
+  // When a scalar key and a dotted key share a path prefix ('a' and 'a.b'), one
+  // spelling assigns the parameter a value and the other nests keys under it: a
+  // structural conflict. It is a duplicate like 'a' and 'a[]': both shapes are
+  // combined in key order and reduced by mergeStrategy, so neither one silently
+  // replaces the other. keepLast alone cannot show that (it gave the same results
+  // when the later key overwrote the earlier one), so all three strategies are
+  // pinned. Reports, strict mode and the merge rules are covered in
+  // tests/hppx.structural-conflict.test.ts.
 
-  test("collision {a:1,'a.b':2} -> {a:{b:2}}: dotted key wins when processed last — pins current behavior", () => {
-    // 'a.b' is inserted after 'a'; expandObjectPaths expands it last and
-    // setInExpanded overwrites result.a (scalar 1) with {b:2} because it replaces
-    // any non-plain-object at an intermediate path segment with a fresh {}.
-    const result = sanitize({ a: 1, "a.b": 2 } as any);
-    expect(result).toEqual({ a: { b: 2 } });
-  });
+  test.each([
+    { mergeStrategy: "keepLast", expected: { a: { b: 2 } } },
+    { mergeStrategy: "keepFirst", expected: { a: 1 } },
+    { mergeStrategy: "combine", expected: { a: [1, { b: 2 }] } },
+  ] as const)(
+    "scalar, then dotted key {a:1,'a.b':2}: both shapes count, in key order ($mergeStrategy)",
+    ({ mergeStrategy, expected }) => {
+      const result = sanitize<Record<string, unknown>>({ a: 1, "a.b": 2 }, { mergeStrategy });
+      expect(result).toEqual(expected);
+      expect(Object.keys(result)).toEqual(["a"]);
+    },
+  );
 
-  test("collision reversed {'a.b':2,a:1} -> {a:1}: plain key wins when processed last — pins current behavior", () => {
-    // 'a' is processed after 'a.b' expansion; assignExpanded overwrites the nested
-    // object {b:2} with the scalar 1 because exactly one side is a plain object.
-    const result = sanitize({ "a.b": 2, a: 1 } as any);
-    expect(result).toEqual({ a: 1 });
-  });
+  test.each([
+    { mergeStrategy: "keepLast", expected: { a: 1 } },
+    { mergeStrategy: "keepFirst", expected: { a: { b: 2 } } },
+    { mergeStrategy: "combine", expected: { a: [{ b: 2 }, 1] } },
+  ] as const)(
+    "dotted key, then scalar {'a.b':2,a:1}: both shapes count, in key order ($mergeStrategy)",
+    ({ mergeStrategy, expected }) => {
+      const result = sanitize<Record<string, unknown>>({ "a.b": 2, a: 1 }, { mergeStrategy });
+      expect(result).toEqual(expected);
+      expect(Object.keys(result)).toEqual(["a"]);
+    },
+  );
 });
 
 describe("cross-source partial mutation on limit error — in-order in-place commit model (C9)", () => {
   // Pins: sources are processed in order (the `sources` array) and each source's sanitized
-  // result is committed in-place to req via setReqPropertySafe (src/index.ts:1037) before the
+  // result is committed in-place to req via setReqPropertySafe before the
   // next source begins. When a later source exceeds maxDepth or maxKeys, the error is forwarded
   // to next() immediately — but any earlier sources that already completed are already sanitized
   // on req while the throwing source stays raw.
@@ -324,7 +444,7 @@ describe("cross-source partial mutation on limit error — in-order in-place com
   test("earlier source (query) committed in-place before later source (body) throws on maxDepth — pins current behavior", () => {
     // Pins the in-order, in-place commit model: req.query is reduced and written
     // to req before body processing even starts. A body that exceeds maxDepth causes
-    // expandObjectPaths (src/index.ts:1019) to throw, which the outer catch forwards to
+    // expandObjectPaths to throw, which the outer catch forwards to
     // next(error). At that point req.query is already { x: "2" } and req.body is unchanged.
     const middleware = hppx({
       maxDepth: 1,
@@ -362,9 +482,9 @@ describe("cross-source partial mutation on limit error — in-order in-place com
 
 describe("combine + whitelist interaction — current intended behavior (C4)", () => {
   // Pins: detectAndReduce stores the original (pre-combine) cloned array in the polluted tree
-  // (src/index.ts:731), then mergeValues flattens it for the cleaned output. Afterwards,
+  // (setIn in processNode), then mergeValues flattens it for the cleaned output. Afterwards,
   // moveWhitelistedFromPolluted restores the raw polluted-tree entry into cleaned for whitelisted
-  // keys (src/index.ts:626-655). This means whitelisted keys preserve the un-flattened array —
+  // keys. This means whitelisted keys preserve the un-flattened array —
   // the data-preservation contract documented in the README as "Keys allowed to remain as arrays".
   // Do NOT alter this two-pass flow (detectAndReduce → moveWhitelistedFromPolluted).
 
@@ -392,7 +512,7 @@ describe("combine + whitelist interaction — current intended behavior (C4)", (
 
   test("combine + whitelist middleware: req.queryPolluted pruned empty for whitelisted key — pins current behavior", async () => {
     // Pins: after moveWhitelistedFromPolluted restores x from polluted tree, pollutedTree.x is
-    // deleted (src/index.ts:649), so req.queryPolluted becomes {} even though pollution was
+    // deleted, so req.queryPolluted becomes {} even though pollution was
     // detected. The query value is preserved as the raw array from the polluted tree.
     const app = express();
     app.use(

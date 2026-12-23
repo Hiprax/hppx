@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import express from "express";
 import request from "supertest";
 import hppx, {
@@ -94,12 +95,35 @@ describe("hppx - Security Features", () => {
   });
 
   describe("Prototype pollution protection", () => {
-    test("blocks __proto__ in keys", () => {
-      const input = { __proto__: { polluted: true }, safe: "value" } as any;
-      const cleaned = sanitize(input);
-      // __proto__ should not be an own property
-      expect(Object.prototype.hasOwnProperty.call(cleaned, "__proto__")).toBe(false);
-      expect(cleaned.safe).toBe("value");
+    test.each([
+      {
+        place: "at the top level",
+        json: '{ "__proto__": { "polluted": true }, "safe": "value" }',
+        holder: (root: any) => root,
+      },
+      {
+        place: "in a nested object",
+        json: '{ "user": { "__proto__": { "polluted": true }, "safe": "value" } }',
+        holder: (root: any) => root.user,
+      },
+    ])("blocks __proto__ in keys, $place", ({ json, holder }) => {
+      // JSON.parse creates an own key named `__proto__`, as a JSON body parser does. An
+      // object literal would set the prototype instead, and there would be no key to block.
+      const input = JSON.parse(json);
+      expect(Object.keys(holder(input))).toEqual(["__proto__", "safe"]);
+
+      try {
+        const cleaned = holder(sanitize(input));
+
+        expect(Object.getOwnPropertyNames(cleaned)).toEqual(["safe"]);
+        expect(cleaned.safe).toBe("value");
+        // The value became neither the prototype of the result nor a part of the shared one.
+        expect(Object.getPrototypeOf(cleaned)).toBe(Object.prototype);
+        expect(({} as any).polluted).toBeUndefined();
+      } finally {
+        // Only a failing run leaves anything here; it must not reach the other tests.
+        delete (Object.prototype as any).polluted;
+      }
     });
 
     test("blocks constructor in keys", () => {
@@ -143,6 +167,22 @@ describe("hppx - Security Features", () => {
       expect(cleaned["..."]).toBeUndefined();
       expect(cleaned["[[["]).toBeUndefined();
       expect(cleaned.normal).toBe("ok");
+    });
+  });
+
+  describe("Input of sanitize() that is not a plain object", () => {
+    test("is returned as it is: neither copied, nor reduced, nor changed", () => {
+      class Filter {
+        safe = "value";
+        list = ["1", "2"];
+      }
+      const input = new Filter();
+
+      // The middleware skips such a request part in the same way.
+      const result: unknown = sanitize(input as unknown as Record<string, unknown>);
+
+      expect(result).toBe(input);
+      expect(input).toStrictEqual(new Filter());
     });
   });
 
@@ -249,6 +289,187 @@ describe("hppx - Security Features", () => {
         expect(cleaned[k]).toBe("v");
       }
     });
+
+    describe("Arabic letter mark, line separator and paragraph separator", () => {
+      // U+061C is the one character of Unicode's Bidi_Control set that the list above
+      // does not have. Some tools read U+2028 and U+2029 as a line break, so a key that
+      // holds one could forge a line in a log. All three are written as escapes, because
+      // nobody can see them in a source file.
+      const marks = [
+        { name: "ALM (U+061C)", ch: "\u061C" },
+        { name: "LINE SEPARATOR (U+2028)", ch: "\u2028" },
+        { name: "PARAGRAPH SEPARATOR (U+2029)", ch: "\u2029" },
+      ];
+      const keys = marks.flatMap(({ name, ch }) => [
+        { name, position: "start", key: `${ch}role` },
+        { name, position: "middle", key: `ro${ch}le` },
+        { name, position: "end", key: `role${ch}` },
+      ]);
+
+      test.each(keys)("sanitize() drops a key with $name at its $position", ({ key }) => {
+        const out = sanitize({ before: "1", [key]: ["user", "admin"], after: "2" });
+        // The exact object: the key is gone, not kept without the character.
+        expect(out).toStrictEqual({ before: "1", after: "2" });
+      });
+
+      test.each(keys)(
+        "a nested object and an object in an array lose a key with $name at its $position",
+        ({ key }) => {
+          const req: Record<string, unknown> = {
+            headers: {},
+            query: {
+              user: { id: "1", [key]: ["user", "admin"], deep: { [key]: "x", ok: "2" } },
+              items: [{ [key]: "x", ok: "3" }],
+              after: "4",
+            },
+          };
+          const next = jest.fn();
+          hppx({ logPollution: false })(req, {}, next);
+
+          expect(next.mock.calls).toEqual([[]]);
+          expect(req.query).toStrictEqual({
+            user: { id: "1", deep: { ok: "2" } },
+            items: { ok: "3" },
+            after: "4",
+          });
+          // Neither as an entry of its own nor inside the array that is reported.
+          expect(req.queryPolluted).toStrictEqual({ items: [{ ok: "3" }] });
+        },
+      );
+
+      test.each(keys)(
+        "a dotted or bracketed key is dropped as a whole when a segment has $name at its $position",
+        ({ key }) => {
+          const out = sanitize({
+            "user.id": "1",
+            [`user.${key}`]: "2",
+            [`${key}.name`]: "3",
+            [`list[${key}]`]: "4",
+            after: "5",
+          });
+          // No `list: {}` either: nothing of such a key is written.
+          expect(out).toStrictEqual({ user: { id: "1" }, after: "5" });
+        },
+      );
+
+      test.each(marks)("a value with $name is kept: only keys are checked", ({ ch }) => {
+        const out = sanitize({ a: `x${ch}y`, b: { c: `${ch}z` } });
+        expect(out).toStrictEqual({ a: `x${ch}y`, b: { c: `${ch}z` } });
+      });
+
+      describe.each(["simple", "extended"])("in a request, with the %s query parser", (parser) => {
+        test.each(keys)(
+          "a repeated key with $name at its $position reaches neither the route nor a report",
+          async ({ key }) => {
+            const sent = encodeURIComponent(key);
+            const answer = await getQuery(
+              parser,
+              `before=1&${sent}=user&x=1&x=2&${sent}=admin&after=2`,
+            );
+            // The duplicate `x` shows that this request is reported, and what the report holds.
+            expect(answer).toStrictEqual({
+              status: 200,
+              body: {
+                query: { before: "1", x: "2", after: "2" },
+                queryPolluted: { x: ["1", "2"] },
+              },
+              reports: [{ source: "query", pollutedKeys: ["query.x"] }],
+              logged: [
+                "[hppx] HTTP Parameter Pollution detected - 1 parameter(s) affected: query.x",
+              ],
+            });
+          },
+        );
+
+        test.each(marks)(
+          "strict lets a repeated key with $name pass, plain or nested: it is dropped first",
+          async ({ ch }) => {
+            const sent = encodeURIComponent(`ro${ch}le`);
+            const answer = await getQuery(
+              parser,
+              `${sent}=user&${sent}=admin&user[id]=1&user[${sent}]=a&user[${sent}]=b&after=2`,
+              { strict: true },
+            );
+            expect(answer).toStrictEqual({
+              status: 200,
+              body: { query: { user: { id: "1" }, after: "2" }, queryPolluted: {} },
+              reports: [],
+              logged: [],
+            });
+          },
+        );
+      });
+    });
+
+    describe("code points next to the changed ranges, and the zero-width space and joiners, stay accepted in keys", () => {
+      // The code points directly before and after U+061C and the range U+2028 to U+202E,
+      // and the zero-width space and joiners: names in several scripts need the joiners,
+      // so rejecting them would lose real keys.
+      const accepted = [
+        { name: "ARABIC SEMICOLON (U+061B)", ch: "\u061B" },
+        { name: "ARABIC END OF TEXT MARK (U+061D)", ch: "\u061D" },
+        { name: "HYPHENATION POINT (U+2027)", ch: "\u2027" },
+        { name: "NARROW NO-BREAK SPACE (U+202F)", ch: "\u202F" },
+        { name: "ZERO WIDTH SPACE (U+200B)", ch: "\u200B" },
+        { name: "ZERO WIDTH NON-JOINER (U+200C)", ch: "\u200C" },
+        { name: "ZERO WIDTH JOINER (U+200D)", ch: "\u200D" },
+      ];
+
+      test.each(accepted)("sanitize() keeps a key with $name in any position", ({ ch }) => {
+        const out = sanitize({
+          [`${ch}key`]: "1",
+          [`k${ch}ey`]: "2",
+          [`key${ch}`]: "3",
+          [`user.na${ch}me`]: "4",
+        });
+        expect(out).toStrictEqual({
+          [`${ch}key`]: "1",
+          [`k${ch}ey`]: "2",
+          [`key${ch}`]: "3",
+          user: { [`na${ch}me`]: "4" },
+        });
+      });
+
+      describe.each(["simple", "extended"])("in a request, with the %s query parser", (parser) => {
+        test.each(accepted)("a repeated key with $name is reduced and reported", async ({ ch }) => {
+          const key = `ro${ch}le`;
+          const sent = encodeURIComponent(key);
+          const answer = await getQuery(parser, `${sent}=user&${sent}=admin`);
+          expect(answer).toStrictEqual({
+            status: 200,
+            body: { query: { [key]: "admin" }, queryPolluted: { [key]: ["user", "admin"] } },
+            reports: [{ source: "query", pollutedKeys: [`query.${key}`] }],
+            logged: [
+              `[hppx] HTTP Parameter Pollution detected - 1 parameter(s) affected: query.${key}`,
+            ],
+          });
+        });
+      });
+    });
+
+    /** Sends `GET /t?<query>` as it is written, and returns all that hppx makes of it. */
+    async function getQuery(parser: string, query: string, options: HppxOptions = {}) {
+      const reports: unknown[] = [];
+      const logged: unknown[] = [];
+      const app = express();
+      app.set("query parser", parser);
+      app.use(
+        hppx({
+          onPollutionDetected: (_req, info) => {
+            reports.push(info);
+          },
+          logger: (entry) => {
+            logged.push(entry);
+          },
+          ...options,
+        }),
+      );
+      app.get("/t", (req, res) => {
+        res.json({ query: req.query, queryPolluted: req.queryPolluted });
+      });
+      const { status, body } = await request(app).get(`/t?${query}`);
+      return { status, body: body as unknown, reports, logged };
+    }
   });
 
   describe("Options validation", () => {
@@ -665,7 +886,7 @@ describe("hppx - Security Features", () => {
   });
 
   describe("onPollutionDetected callback throw is swallowed", () => {
-    // These tests exercise the try/catch at src/index.ts:1102-1121 that silently
+    // These tests exercise the try/catch around the callback that silently
     // discards user-callback errors so they cannot disrupt request processing.
 
     test("non-strict: throwing callback contained; next() called without error; req.queryPolluted populated", () => {
@@ -690,9 +911,8 @@ describe("hppx - Security Features", () => {
     });
 
     test("strict + throwing callback: throw contained; 400 HPP_DETECTED still returned; next not called", () => {
-      // The onPollutionDetected try/catch (src/index.ts:1102-1121) runs BEFORE the
-      // strict block (src/index.ts:1123-1130), so a contained throw cannot suppress
-      // the strict 400 response.
+      // The onPollutionDetected try/catch runs BEFORE the strict block, so a
+      // contained throw cannot suppress the strict 400 response.
       const mw = hppx({
         strict: true,
         onPollutionDetected: () => {
@@ -716,7 +936,7 @@ describe("hppx - Security Features", () => {
   });
 
   describe("strict mode degrades gracefully when res.status is not a function", () => {
-    // Exercises the third operand of the compound condition at src/index.ts:1123:
+    // Exercises the third operand of the strict mode condition:
     // `strict && res && typeof res.status === "function"`. When res.status is
     // absent (non-Express harness), the condition short-circuits to false and
     // the middleware falls through to next() rather than throwing a TypeError.
@@ -760,28 +980,59 @@ describe("hppx - Security Features", () => {
       expect(result.ref.ref).toEqual({});
     });
 
-    test("circular references in middleware do not crash", async () => {
-      const app = express();
-      app.use(express.json());
-      app.use(hppx({ checkBodyContentType: "any", logPollution: false }));
-      app.post("/test", (req, res) => res.json({ ok: true }));
+    test.each([
+      {
+        cycle: "an object that holds itself",
+        makeBody: () => {
+          const body: any = { name: "root", child: { name: "child" } };
+          body.child.parent = body;
+          body.self = body;
+          return body;
+        },
+        // Each reference back to an object that is still being read ends in `{}`.
+        received: { name: "root", child: { name: "child", parent: {} }, self: {} },
+        polluted: {},
+      },
+      {
+        cycle: "an array that holds the object it belongs to",
+        makeBody: () => {
+          const body: any = { name: "root", list: ["x"] };
+          body.list.push(body);
+          return body;
+        },
+        // The object is the last value of the list, so keepLast selects it. The list inside
+        // it leads back to the first one and ends in `[]`, which has no last value.
+        received: { name: "root", list: { name: "root", list: undefined } },
+        polluted: { list: ["x", { name: "root", list: [] }] },
+      },
+    ])(
+      "circular references in middleware do not crash: $cycle",
+      async ({ makeBody, received, polluted }) => {
+        // JSON and forms cannot carry a cycle, but another middleware can put one on `req.body`.
+        const body = makeBody();
+        // `inspect` marks a cycle in its text, so this is the whole object as it was sent.
+        const sent = inspect(body, { depth: null });
+        const seen: unknown[] = [];
+        const app = express();
+        app.use((req, _res, next) => {
+          req.body = body;
+          next();
+        });
+        app.use(hppx({ checkBodyContentType: "any", logPollution: false }));
+        app.post("/test", (req, res) => {
+          seen.push({ body: req.body, bodyPolluted: req.bodyPolluted });
+          // Throws if a cycle is left.
+          res.json(req.body);
+        });
 
-      // We can't send a circular ref over HTTP, but we can test
-      // that the middleware processes deeply nested objects without crashing
-      const deep: any = {};
-      let cur = deep;
-      for (let i = 0; i < 15; i++) {
-        cur.nested = {};
-        cur = cur.nested;
-      }
-      cur.value = "leaf";
+        const res = await request(app).post("/test");
 
-      const res = await request(app)
-        .post("/test")
-        .set("content-type", "application/json")
-        .send(deep);
-      expect(res.status).toBe(200);
-    });
+        expect(res.status).toBe(200);
+        expect(seen).toStrictEqual([{ body: received, bodyPolluted: polluted }]);
+        // The object the other middleware holds is unchanged, its cycle included.
+        expect(inspect(body, { depth: null })).toBe(sent);
+      },
+    );
   });
 
   describe("Depth limits in expandObjectPaths and safeDeepClone", () => {
@@ -799,20 +1050,86 @@ describe("hppx - Security Features", () => {
       expect(() => sanitize(deep, { maxDepth: 3 })).toThrow(/depth/i);
     });
 
-    test("safeDeepClone respects maxDepth via detectAndReduce", () => {
-      // The middleware uses safeDeepClone internally, test via middleware
-      const app = express();
-      app.use(hppx({ maxDepth: 2, logPollution: false }));
-      app.get("/test", (req, res) => res.json({ ok: true }));
+    describe("safeDeepClone respects maxDepth via detectAndReduce", () => {
+      // The simple parser delivers `a[b][c]` as one flat key. Expansion turns it into nested
+      // objects without counting them, so the copy made afterwards has to enforce the limit.
+      const requests = [
+        {
+          deepest: "an object",
+          query: "a[b][c][d]=value",
+          accepted: { a: { b: { c: { d: "value" } } } },
+        },
+        { deepest: "an array", query: "a[b][c]=1&a[b][c]=2", accepted: { a: { b: { c: "2" } } } },
+        // `a` holds a value and nested keys, so its object sits in an array, one level deeper.
+        {
+          deepest: "an object in an array",
+          query: "a=1&a[b][c]=2",
+          accepted: { a: { b: { c: "2" } } },
+        },
+      ];
 
-      // Deep query string will trigger the depth check
-      return request(app)
-        .get("/test")
-        .query({ "a[b][c][d]": "value" })
-        .then((res) => {
-          expect(res.status).toBeGreaterThanOrEqual(500);
-        });
+      test.each(requests)(
+        "$deepest one level too deep: the error handler gets the depth error, the route does not run",
+        async ({ query }) => {
+          const { status, body, route } = await send({ maxDepth: 2 }, (agent) =>
+            agent.get("/test").query(query),
+          );
+          expect(status).toBe(500);
+          expect(body).toStrictEqual({ error: "Maximum object depth (2) exceeded" });
+          expect(route).not.toHaveBeenCalled();
+        },
+      );
+
+      test.each(requests)(
+        "$deepest at the limit reaches the route",
+        async ({ query, accepted }) => {
+          const { status, body, route } = await send({ maxDepth: 3 }, (agent) =>
+            agent.get("/test").query(query),
+          );
+          expect(status).toBe(200);
+          expect(body).toStrictEqual({ query: accepted });
+          expect(route).toHaveBeenCalledTimes(1);
+        },
+      );
     });
+
+    test("without maxDepth the middleware accepts 20 levels of nesting and rejects 21", async () => {
+      const nested = (levels: number): object => (levels === 0 ? {} : { next: nested(levels - 1) });
+      const post = (levels: number) =>
+        send({ checkBodyContentType: "any" }, (agent) => agent.post("/test").send(nested(levels)));
+
+      const accepted = await post(20);
+      expect(accepted.status).toBe(200);
+      expect(accepted.body).toStrictEqual({ query: {}, body: nested(20) });
+      expect(accepted.route).toHaveBeenCalledTimes(1);
+
+      const rejected = await post(21);
+      expect(rejected.status).toBe(500);
+      expect(rejected.body).toStrictEqual({ error: "Maximum object depth (20) exceeded" });
+      expect(rejected.route).not.toHaveBeenCalled();
+    });
+
+    /** Sends one request to an app with hppx, one route and an error handler. */
+    async function send(
+      options: HppxOptions,
+      build: (agent: ReturnType<typeof request>) => request.Test,
+    ) {
+      const route = jest.fn();
+      const app = express();
+      app.set("query parser", "simple");
+      app.use(express.json());
+      app.use(hppx({ logPollution: false, ...options }));
+      app.all("/test", (req, res) => {
+        route();
+        res.json({ query: req.query, body: req.body });
+      });
+      // Like Express's own handler: the status the error carries, else 500.
+      app.use((err: any, _req: any, res: any, _next: any) => {
+        res.status(err.status ?? err.statusCode ?? 500).json({ error: err.message });
+      });
+      const { status, body } = await build(request(app));
+      return { status, body: body as unknown, route };
+    }
   });
 
   describe("Pollution logging", () => {
@@ -1239,6 +1556,73 @@ describe("hppx - Security Features", () => {
     });
   });
 
+  describe("a `get` or `set` planted on Object.prototype does not stop the writes", () => {
+    // `Object.defineProperty` also reads the fields its descriptor inherits. With an
+    // ordinary object as the descriptor, prototype pollution elsewhere in the process
+    // makes every definition throw: Express 5's `req.query` then kept the duplicate.
+    const plant = (field: string) => {
+      (Object.prototype as Record<string, unknown>)[field] = "planted";
+    };
+    const unplant = () => {
+      for (const field of ["get", "set"]) {
+        delete (Object.prototype as Record<string, unknown>)[field];
+      }
+    };
+    afterEach(unplant);
+
+    test.each(["get", "set"])(
+      "Object.prototype.%s: a request is sanitized as usual",
+      async (field) => {
+        const logged: unknown[] = [];
+        const middleware = hppx({ logger: (entry) => logged.push(entry), logPollution: false });
+        let flag: PropertyDescriptor | undefined;
+        const app = express();
+        // Planted only while hppx runs, so nothing else in the process meets it.
+        app.use((req, res, next) => {
+          plant(field);
+          try {
+            middleware(req, res, (err) => {
+              unplant();
+              flag = Object.getOwnPropertyDescriptor(req, "__hppxProcessed_query");
+              next(err);
+            });
+          } finally {
+            unplant();
+          }
+        });
+        app.get("/", (req, res) => {
+          res.json({ query: req.query, queryPolluted: req.queryPolluted, keys: Object.keys(req) });
+        });
+
+        const res = await request(app).get("/?a=1&a=2&toString=x");
+
+        expect(res.status).toBe(200);
+        expect(res.body.query).toEqual({ a: "2", toString: "x" });
+        expect(res.body.queryPolluted).toEqual({ a: ["1", "2"] });
+        expect(res.body.keys).toContain("query");
+        expect(res.body.keys).not.toContain("queryPolluted");
+        expect(flag).toEqual({
+          value: true,
+          writable: false,
+          enumerable: false,
+          configurable: false,
+        });
+        expect(logged).toEqual([]);
+      },
+    );
+
+    test.each(["get", "set"])("Object.prototype.%s: sanitize() keeps inherited names", (field) => {
+      plant(field);
+      const cleaned = sanitize<Record<string, unknown>>({ toString: ["1", "2"], "valueOf.x": "3" });
+      unplant();
+
+      expect(Object.entries(cleaned)).toEqual([
+        ["toString", "2"],
+        ["valueOf", { x: "3" }],
+      ]);
+    });
+  });
+
   describe("Non-enumerable *Polluted properties", () => {
     function invokeDirectly(mw: ReturnType<typeof hppx>, reqOverrides: Record<string, unknown>) {
       const req: any = { headers: {}, ...reqOverrides };
@@ -1335,6 +1719,52 @@ describe("hppx - Security Features", () => {
       expect(Object.getOwnPropertyDescriptor(req, "queryPolluted")!.enumerable).toBe(false);
       // And still absent from serialization
       expect(Object.keys(req)).not.toContain("queryPolluted");
+    });
+  });
+
+  describe("The polluted tree shares no array or plain object with the caller", () => {
+    // `req.queryPolluted` is the record of what was sent. If it held the caller's own
+    // arrays or objects, code that changes one of them would change the other as well.
+    const reported = [{ id: "1", tags: ["x", "y"], owner: { name: "z" } }, { id: "2" }];
+
+    /** Every array and object in `root`, `root` included. */
+    const objectsIn = (root: unknown): object[] =>
+      typeof root === "object" && root !== null
+        ? [root, ...Object.values(root).flatMap(objectsIn)]
+        : [];
+
+    test.each([
+      {
+        name: "an array of objects",
+        makeQuery: () => ({
+          a: [{ id: "1", tags: ["x", "y"], owner: { name: "z" } }, { id: "2" }],
+        }),
+      },
+      {
+        name: "an array hppx combined from two spellings",
+        makeQuery: () => ({
+          a: [{ id: "1", tags: ["x", "y"], owner: { name: "z" } }],
+          "a[]": [{ id: "2" }],
+        }),
+      },
+    ])("$name is copied at every level", ({ makeQuery }) => {
+      const sent = makeQuery();
+      const sentObjects = objectsIn(sent);
+      const req: Record<string, any> = { headers: {}, query: sent };
+      const next = jest.fn();
+      hppx({ logPollution: false })(req, {}, next);
+
+      expect(next.mock.calls).toEqual([[]]);
+      expect(req.queryPolluted).toStrictEqual({ a: reported });
+      expect(req.queryPolluted.a).not.toBe(sent.a);
+      expect(objectsIn(req.queryPolluted).filter((held) => sentObjects.includes(held))).toEqual([]);
+
+      const held = req.queryPolluted.a;
+      held[0].tags.push("changed");
+      held[0].owner.name = "changed";
+      held[1].id = "changed";
+      held.push("changed");
+      expect(sent).toStrictEqual(makeQuery());
     });
   });
 

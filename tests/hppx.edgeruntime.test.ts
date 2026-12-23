@@ -1,5 +1,3 @@
-import * as fs from "fs";
-import * as path from "path";
 import hppx from "../src/index";
 
 /**
@@ -16,7 +14,7 @@ import hppx from "../src/index";
  * narrowly assert that the hppx code path itself does not read `process`.
  */
 
-describe("hppx - edge runtime portability (no `process`)", () => {
+describe("hppx - edge runtime portability (no usable `process`)", () => {
   const originalProcess: any = (globalThis as any).process;
   const originalConsoleError = console.error;
 
@@ -27,19 +25,25 @@ describe("hppx - edge runtime portability (no `process`)", () => {
     console.error = originalConsoleError;
   });
 
-  test("logger-fallback path does not throw ReferenceError when `process` is undefined", () => {
-    const consoleErrors: any[] = [];
-    console.error = jest.fn((...args) => consoleErrors.push(args));
-
-    const failingLogger = () => {
-      throw new Error("Logger failed!");
+  /**
+   * Sends one request over the depth limit through a middleware whose logger
+   * fails, after `enterRuntime` has changed `globalThis.process`. Returns only
+   * once `process` is restored, so assertions run in a normal environment.
+   */
+  function failInRuntime(enterRuntime: () => void) {
+    const printed: unknown[][] = [];
+    console.error = (...args: unknown[]) => {
+      printed.push(args);
     };
+    const loggerError = new Error("Logger failed!");
 
-    // Build middleware while `process` is still defined (option validation
+    // Build middleware while `process` is still usable (option validation
     // happens at construction time and is not the path under test).
     const middleware = hppx({
       maxDepth: 1,
-      logger: failingLogger,
+      logger: () => {
+        throw loggerError;
+      },
       logPollution: false,
     });
 
@@ -52,18 +56,14 @@ describe("hppx - edge runtime portability (no `process`)", () => {
       headers: {},
     };
     const res: any = { status: () => res, json: () => res };
-    let nextErr: unknown = null;
+    const forwarded: unknown[] = [];
     const next = (err?: unknown) => {
-      nextErr = err;
+      forwarded.push(err);
     };
-
-    // Now simulate an edge runtime by deleting `globalThis.process` for the
-    // duration of the middleware call. The hppx logger-fallback path must NOT
-    // throw a ReferenceError trying to read `process.env.NODE_ENV`.
-    delete (globalThis as any).process;
 
     let threw: unknown = null;
     try {
+      enterRuntime();
       middleware(req, res, next);
     } catch (err) {
       threw = err;
@@ -72,22 +72,56 @@ describe("hppx - edge runtime portability (no `process`)", () => {
       // continue to function normally.
       (globalThis as any).process = originalProcess;
     }
+    return { threw, forwarded, printed, loggerError };
+  }
 
+  /** The depth error went to `next()` once, and both failures were printed, in full and in order. */
+  function expectBothErrorsPrinted(outcome: ReturnType<typeof failInRuntime>) {
+    const { threw, forwarded, printed, loggerError } = outcome;
     expect(threw).toBeNull();
-    // The middleware should have caught the deep-nesting error internally,
-    // hit the failing logger, fallen back to console.error, and called next(error).
-    expect(nextErr).toBeInstanceOf(Error);
-    const hppxErrors = consoleErrors.filter((args) =>
-      args.some((arg: any) => typeof arg === "string" && arg.includes("[hppx]")),
-    );
-    expect(hppxErrors.length).toBeGreaterThan(0);
+    expect(forwarded).toEqual([new Error("Maximum object depth (1) exceeded")]);
+    expect(printed).toEqual([
+      ["[hppx] Logger failed:", loggerError],
+      ["[hppx] Original error:", forwarded[0]],
+    ]);
+    // `toEqual` compares errors by their message: these are the very same objects.
+    expect(printed[0]![1]).toBe(loggerError);
+    expect(printed[1]![1]).toBe(forwarded[0]);
+  }
+
+  test("logger-fallback path does not throw ReferenceError when `process` is undefined", () => {
+    const outcome = failInRuntime(() => {
+      delete (globalThis as any).process;
+    });
+
+    expectBothErrorsPrinted(outcome);
   });
 
-  test("source no longer guards logger fallback by NODE_ENV", () => {
-    // Defense-in-depth: assert the dev/prod gate is gone from the source.
-    // The fallback should ALWAYS log on logger failure, since logger failure
-    // is a developer bug regardless of NODE_ENV.
-    const src = fs.readFileSync(path.join(__dirname, "..", "src", "index.ts"), "utf8");
-    expect(src).not.toMatch(/process\.env\.NODE_ENV\s*!==\s*["']production["']/);
+  test("logger-fallback path works when every read of `process.env` throws", () => {
+    const reads: string[] = [];
+    const deny = (operation: string) => () => {
+      reads.push(operation);
+      throw new Error("process.env is not available");
+    };
+    const env: any = new Proxy(
+      {},
+      {
+        get: deny("get"),
+        has: deny("has"),
+        ownKeys: deny("ownKeys"),
+        getOwnPropertyDescriptor: deny("getOwnPropertyDescriptor"),
+      },
+    );
+    // The environment is as hostile as the name says.
+    expect(() => env.NODE_ENV).toThrow("process.env is not available");
+    expect(reads.splice(0)).toEqual(["get"]);
+
+    const outcome = failInRuntime(() => {
+      (globalThis as any).process = Object.create(originalProcess, { env: { value: env } });
+    });
+
+    expectBothErrorsPrinted(outcome);
+    // hppx does not even try, so nothing depends on the read being caught.
+    expect(reads).toEqual([]);
   });
 });

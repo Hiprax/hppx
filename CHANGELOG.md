@@ -1,5 +1,294 @@
 # Changelog
 
+## v0.6.0 - Hidden duplicates reported, safer callbacks & toolchain refresh (2026-12-23)
+
+A minor release with behavior changes: duplicates that were hidden by a nested spelling of the same
+parameter, or by an object keyed by index, are now detected, reduced and reported like any other
+duplicate. A failing `logger` or `onPollutionDetected` can no longer end the process, and three more
+invisible characters are rejected in keys. No API changes.
+
+### Breaking
+
+- **A parameter that arrives both as a value and with nested keys is a duplicate.** One spelling
+  assigns `a` a value and another nests keys under it (`?a=1&a.b=2`, in either order). The later
+  shape used to replace the earlier one without a signal. Under the `simple` query parser, the
+  default of Express 5, a nested key between two plain spellings
+  (`?role=user&role[x]=1&role[]=admin`) hid that duplicate from `strict` mode, from `keepFirst` and
+  from every report. Both shapes are now combined in key order, like any other duplicate: `strict`
+  answers 400, `req.queryPolluted.a` is `["1", { b: "2" }]`, `keepFirst` gives `"1"` and `combine`
+  keeps the array. Nested keys that follow each other stay in one object. With the default
+  `keepLast`, the reduced value of flat keys (`a`, `a.b`, `a[b]`) stays what it was; it can differ
+  where such a conflict sits inside a nested object of the input (in a JSON body, in `sanitize()`,
+  or nested by an `extended` parser), where an empty array takes part, or where the value is a list
+  that arrives as an object (next entry). Whitelists and limits see the combined array:
+  `whitelist: ["a"]` restores `["1", { b: "2" }]` instead of `{ b: "2" }`, `whitelist: ["a.b"]` no
+  longer restores a duplicated `a.b` while `a` also has a value, a restored array takes the duplicates
+  inside it along, so `onPollutionDetected` may have nothing left to report (README, FAQ 7),
+  `maxArrayLength` can cut the later shape, the array counts as one level for `maxDepth`, and
+  `maxKeys` also counts the nested keys that a later value used to replace. There is no option to
+  switch this off. **Migration:** send a parameter either as a value or with nested keys, not both
+  (`src/index.ts`, `openObject`, `mergePlainInto`, `mergeExpandedValue`, `setInExpanded`).
+- **A long list in a query is a duplicate, as a short one already was.** In current releases of
+  Express 5, the `extended` query parser (`app.set("query parser", "extended")`) delivers up to 20
+  values of a parameter as an array, which hppx reduces and reports. It delivers more than 20,
+  whether the parameter is repeated or sent as an index list (`row[0]` to `row[20]`), as an object
+  keyed by index, and hppx passed that object on unreported. Some Express 4 releases before 4.22.2
+  can do the same; 4.22.2 and later deliver an array. When the parser of the query or of an
+  urlencoded body delivers a nested object whose keys, once hppx has expanded them and dropped the
+  unwanted ones, are exactly `0` to `n-1` (at least two), hppx now reads it as the array it stands
+  for: `strict` answers 400, `mergeStrategy` reduces it, and `whitelist` restores an array where the
+  route used to get an object, with at most `maxArrayLength` values. The same goes for such an
+  object from a custom query parser. Top-level parameters named `0`, `1` and so on, JSON bodies,
+  `req.params` and `sanitize()` are not affected, and neither are the objects hppx itself builds
+  from dotted or bracketed names, nor objects inside an array, which is reported anyway. There is no
+  option to switch this off. **Migration:** name a parameter that is meant to hold a list in
+  `whitelist`, do not use `strict` on that route, and read the parameter as an array
+  (`src/index.ts`, `listFromIndexKeys`, `expandObjectPaths`).
+
+### Fixed
+
+- An `async` `logger` that fails can no longer end the process. hppx called it without handling the
+  promise it returned, so a rejection (a log service that is down, for example) was unhandled, which
+  ends a Node.js process by default: one polluted request was enough. A rejected promise now takes
+  the same way as a throw: a warning is printed with `console.warn`, and for a caught error both the
+  logger's failure and the original error go to `console.error`. This holds for everything hppx
+  logs. hppx does not wait for the promise, so a slow logger does not delay the request, and it
+  leaves any returned object that is not a real promise alone (`src/index.ts`, `callLogger`,
+  `catchRejection`).
+- An `onPollutionDetected` callback that fails no longer hides the next source. When it threw for the
+  query, it was not called for a polluted body in the same request, so that report was lost; now a
+  failure for one source does not affect the others. A rejected promise from an `async` callback is
+  ignored, as a throw always was, instead of ending the process as an unhandled rejection. hppx does
+  not wait for the callback, and `strict` still answers 400 when it fails
+  (`src/index.ts`, `hppx`, `catchRejection`).
+- `onPollutionDetected` is called once per polluted source, as documented, also when `sources` lists
+  the same source twice. It used to be called once per entry, so an alert counted the same duplicate
+  twice (`src/index.ts`, `hppx`).
+- `npm run release:prepare` bumps `package-lock.json` together with `package.json`. It wrote only
+  `package.json`, so the release commit kept the previous version in both version fields of the
+  lockfile and nothing reported it. The script now lets `npm version` write both files, without a
+  commit or a tag (`scripts/_lib.mjs`, `setPackageVersion`; `scripts/release-prepare.mjs`).
+- The branch, sync and release scripts fail properly when a command cannot start, for example
+  because `git` is not installed. Such an error carries the string code `ENOENT`, which was passed
+  to `process.exit()`: on Node.js 18 the script ended with exit code 0, as if it had succeeded, and
+  newer versions printed an unrelated `ERR_INVALID_ARG_TYPE` stack trace after the real message.
+  Exit codes from 1 to 255 are still passed on; anything else is now 1 (`scripts/_lib.mjs`,
+  `exitCodeFor`).
+- When a command that runs without showing its output ends a branch, sync or release script, the
+  script now says why: what the command wrote to its error output follows the line that names it
+  (`scripts/_lib.mjs`, `main`).
+- The sync and release scripts no longer end as a success when a question gets no answer (Ctrl+C,
+  Ctrl+D, or no terminal): `release:prepare` could stop after the version bump with exit code 0.
+  They now say so and exit with 1 (`scripts/_lib.mjs`, `confirm`, `ask`).
+- `npm run release:prepare` without a version argument exits with 1 instead of 0, and
+  `scripts/verify.mjs` says which command could not start instead of failing without a reason
+  (`scripts/_lib.mjs`, `scripts/release-prepare.mjs`, `scripts/verify.mjs`).
+
+### Security
+
+- Two ways to hide a repeated parameter behind an object keyed by index are closed. The `extended`
+  query parser and `express.urlencoded({ extended: true })` can build such an object instead of an
+  array: in current releases of Express 5 and in some Express 4 releases before 4.22.2 when a query
+  repeats a parameter more than 20 times, and, in a query or an urlencoded body, when the parameter
+  also has a nested key; if hppx or the parser then dropped that key, only the repeats were left.
+  Both kinds of duplicate passed `strict`, were not reduced and were not reported. Some combinations
+  of repeats, index parameters and nested keys still arrive as an object that cannot be told from
+  ordinary parameters. Where `strict` has to catch every duplicate in a query or a form, use the
+  `simple` query parser (the default of Express 5) and `express.urlencoded({ extended: false })`; a
+  key that hppx drops can still go unreported (`src/index.ts`, `listFromIndexKeys`).
+- Keys that contain U+061C (Arabic letter mark), U+2028 (line separator) or U+2029 (paragraph
+  separator) are dropped, like keys with any other control or bidirectional character. The first was
+  the only character of Unicode's `Bidi_Control` set that hppx still accepted; the other two are read
+  as line breaks by some tools, so such a key could forge a line in a log. As before, a dropped key is
+  not reported as pollution, and values are not checked. The zero-width space (U+200B) and the
+  zero-width joiners (U+200C, U+200D) stay accepted, because real names use them (`src/index.ts`,
+  `FORBIDDEN_KEY_CHARS`).
+- A property named `get` or `set` that prototype pollution elsewhere in the process puts on
+  `Object.prototype` after hppx is loaded no longer stops hppx from writing its results.
+  `Object.defineProperty` also reads the fields its descriptor inherits, so it threw: under Express 5
+  `req.query` kept its duplicates, with only a warning (`strict` still answered 400), and a key such
+  as `toString` failed the request with a 500 (`src/index.ts`, `dataDescriptor`).
+
+### Documentation
+
+- README: an "Upgrading to 0.6.0" note, and FAQ 9 with both new rules: a table of what each merge
+  strategy, `req.queryPolluted` and `strict` give for a value plus nested keys, what that means for
+  `whitelist`, `maxDepth`, `maxArrayLength` and `maxKeys`, and when a list that arrives as an object is
+  read as an array. The protections table, the polluted-tree section, the `whitelist` option and
+  FAQ 6, 7 and 11 agree with it. FAQ 7 used to say that `req.*Polluted` never contains whitelisted
+  keys; it now says when it still does.
+- README, "What hppx Does NOT Protect Against": which duplicates stay undetected under the `extended`
+  query parser and `express.urlencoded({ extended: true })`, and the two parser settings that avoid it.
+- README, options: `onPollutionDetected` and `logger` are not awaited, and what happens when one of them
+  fails. Behavior that did not change but was not stated: a body whose top level is an array is not
+  processed, `excludePaths` is compared with a path relative to the mount point, `preserveNull: false`
+  does not reach arrays that `whitelist` restores, a source replaced after the first `hppx()` is not
+  sanitized again, and the keys of objects inside an array are not expanded, so a dotted or bracketed
+  `$` name stays flat there.
+- README: the lists of rejected key characters name the Arabic letter mark and the line and paragraph
+  separators (FAQ 4, the protections table, Features).
+- README, corrected: an instance that finds a source already processed still applies its own `sources`,
+  `checkBodyContentType` and `excludePaths`, so restoring values in a JSON body needs
+  `checkBodyContentType: "any"` there too. `whitelist` does not restore a key inside a recorded array.
+  The warning for a request property that cannot be written is logged at most once per instance,
+  request and property. A key that is a single dot or bracket is accepted.
+- The pull request template no longer states a number of tests (`.github/PULL_REQUEST_TEMPLATE.md`).
+
+### Build
+
+- Refreshed the development dependencies within their existing ranges (`npm audit fix`,
+  `npm update`): `npm audit` goes from 31 reported vulnerabilities (2 critical, 1 high, 28 moderate)
+  to 0. The `overrides` now resolve `glob` to 14.x everywhere and keep `test-exclude` on 7.x, with
+  `glob` 14 and `minimatch` 11, because the toolchain must keep running on Node.js 18. Only versions
+  published at least 7 days before the refresh were taken. Development-only: hppx still has no
+  runtime dependencies, and the refresh by itself does not change the built files (`package.json`,
+  `package-lock.json`).
+- CI also runs on Node.js 26 (LTS since 2026-10-28); the Node.js 18, 20, 22 and 24 jobs stay
+  (`.github/workflows/ci.yml`).
+- `npm run format` and `npm run format:check` now cover `.mjs` files. The scripts in `scripts/` were
+  linted but not covered by the format gate; the one file that had drifted,
+  `scripts/release-prepare.mjs`, is reformatted (`package.json`).
+- The CHANGELOG stub that `npm run release:prepare` inserts uses the current heading style
+  (`## vX.Y.Z - <Title> (<YYYY-MM-DD>)`, with a hyphen) and passes `npm run format:check`, which
+  rejected the two blank lines it used to leave below the stub. A missing `# Changelog` title is now
+  added; without one, the stub used to land after the first line of the file, inside the newest
+  section. The script now tells you to write the body before the pull request is merged, not
+  "before committing": it commits the stub itself (`scripts/_lib.mjs`, `changelogStub`,
+  `insertChangelogStub`; `scripts/release-prepare.mjs`).
+- `npm run check-dts` notices when `req.queryPolluted`, `req.bodyPolluted` or `req.paramsPolluted` is
+  missing from either built declaration file. Its CommonJS and ESM consumers each read one of the
+  three, and shared one TypeScript program, in which the declarations of one file made up for a gap in
+  the other. Both read all three now and are also compiled separately, and the check fails if a
+  separate program loads the other file. The shared program stays, because it reports where the two
+  files disagree about these properties. The declarations did not change
+  (`scripts/check-dts-consumers.mjs`).
+
+### Tests
+
+- 1139 tests in 18 suites, up from 372 in 14. The coverage floor in `jest.config.ts` rises to the
+  measured values: 100% of statements (was 99.77%) and 96.97% of branches (was 96.16%); functions and
+  lines stay at 100%.
+- New `tests/hppx.structural-conflict.test.ts`: a value and nested keys for one parameter, in every
+  key order and merge strategy, through `sanitize()` and the middleware, with the reports, the
+  `strict` answer and the requests that must still pass.
+- Seeded random tests in the same file: 2,000 flat inputs are checked against a model computed from
+  the input alone (whether a duplicate is reported, when `strict` answers 400, the full result of
+  `keepLast` and `combine`, and the shape `keepFirst` keeps), and 1,000 nested inputs must give what
+  the same values give when they are sent flat. A failure prints the seed and the input. An overlap
+  of 12,000 levels with a conflict at each one ends in the depth error, never in a stack overflow,
+  and 8,000 spellings of one parameter keep every value in order.
+- The same file sends real requests to real Express 5 apps, as a query string under the `simple` and
+  the `extended` parser, as an urlencoded body (`extended: false`) and as a JSON body
+  (`checkBodyContentType: "any"`): a value and nested keys for one parameter give the documented
+  `req.query` or `req.body`, polluted tree, callback and log line under every merge strategy, and the
+  exact 400 answer under `strict` without the route running. Nested keys alone pass `strict` and
+  report nothing.
+- The whitelist, stacking and limit effects of combining a value with nested keys are pinned through
+  the same Express app: what `whitelist: ["a"]` and `whitelist: ["a.b"]` restore, a later instance
+  that restores what an earlier one reduced, `trimValues` inside a restored array, blocked keys that
+  a whitelist never puts back, and the `maxDepth`, `maxKeys` and `maxArrayLength` limits, each with a
+  request just inside the limit. A request over the depth or key limit reaches the error handler with
+  `req.query` as it arrived.
+- New `tests/hppx.indexed-lists.test.ts`: lists of more than 20 values in a query, and two repeats
+  joined by a nested key that is dropped, in a query and in an urlencoded body, sent to real Express
+  5 apps with the `extended` parsers. They give the exact 400 answer under `strict`, the documented
+  value under every merge strategy, one report and one log line, and 21 repeats give what 20 give
+  under each option tried. An object keyed by index from a custom query parser is a list as well.
+  Another part pins what stays an object: parameters named `0` and `1`, nested names, JSON bodies,
+  `req.params`, `sanitize()`, a single index and indexes that start at 1. The caller's objects are
+  not changed.
+- The pins for `{ a: 1, "a.b": 2 }` and the reverse order keep their inputs and `keepLast` results
+  and now cover `keepFirst` and `combine`, the two strategies that show whether both shapes were
+  kept. The case `a=1` with `a.__proto__` in the collision tests expects `["1", {}]` under `combine`
+  instead of `{}`. Comments that described the old rule are rewritten
+  (`tests/hppx.edgecases.test.ts`, `tests/hppx.key-collision.test.ts`).
+- New `tests/hppx.callbacks.test.ts`: a `logger` that throws, that is `async` and throws, or that
+  returns a rejected promise of another realm, in each of the four places hppx logs from. The request
+  gets its normal answer, `next(err)` still receives the original error, and the console shows the
+  fallback exactly once. A logger that works leaves the console empty, a lazy thenable it returns is
+  never started, and a promise that never settles does not delay `next()`. The same kinds of
+  `onPollutionDetected` callback, with and without `strict`: one call per polluted source with the
+  exact report, also when `sources` lists a source twice, the usual answer, and nothing printed.
+- Keys with U+061C, U+2028 or U+2029: each character at the start, in the middle and at the end of a
+  key, through `sanitize()`, in nested, dotted and bracketed keys, inside arrays, and in real requests
+  under the `simple` and the `extended` query parser. Values that contain them are kept, and so are
+  keys with the nearest accepted code points, the zero-width space or the zero-width joiners
+  (`tests/hppx.security.test.ts`).
+- A `get` or a `set` on `Object.prototype` while hppx runs: a real request with a duplicate and a
+  `toString` key gets the usual result, polluted tree and hidden properties, nothing is logged, and
+  `sanitize()` keeps keys with inherited names (`tests/hppx.security.test.ts`).
+- Three behaviors that no test covered are pinned. `req.queryPolluted` holds copies of the arrays and
+  plain objects that were sent, at every level (`tests/hppx.security.test.ts`). An instance logs a
+  failed write to a read-only request once per property and request, also when `sources` lists the
+  query twice. `preserveNull: false` leaves `null` inside a whitelisted array alone, whichever
+  instance restores it (`tests/hppx.edgecases.test.ts`).
+- Three tests that missed the failures they are named for are repaired (`tests/hppx.security.test.ts`).
+  The `__proto__` test now has such a key in its input, at the top level and in a nested object, and
+  checks that neither the prototype of the result nor `Object.prototype` changes. The test for circular
+  references puts a real cycle on `req.body`, through an object and through an array, and checks the
+  exact value the route gets. The depth limit test accepted any status from 500 up, so any crash
+  passed; it now expects status 500 with the depth error and a route that does not run, for nested
+  objects, for an array and for an object in an array, while the same requests pass at the limit. Two
+  things the old tests covered by accident have tests of their own: the middleware's default limit of
+  20 levels, and an object that is not plain, which `sanitize()` returns as it is.
+- Five more tests check what they are named for (`tests/hppx.coverage.test.ts`). The test for a
+  read-only property locked one that hppx never touches; it now locks `req.query`, and pins what the
+  route gets and the one warning that is printed. The test for a `logger` that throws on the error path
+  accepted any status from 400 up; it now expects status 500 with the depth error, one call of the
+  logger, and both failures on the console. The test for the polluted tree of a cyclic input looked at
+  the result of `sanitize()`, which does not include that tree; it now reads `req.bodyPolluted`. Two
+  tests are renamed after what they show and got a second key: an empty whitelist reduces every array,
+  and one whitelist applies to the query and the body of the same request.
+- More performance tests check results and cache use, not only elapsed time
+  (`tests/hppx.performance.test.ts`). Two of the three tests written to flood the path cache used
+  names without a dot or a bracket, which never reach it, so nothing was evicted. All three now use
+  dotted names and count how often the cache is emptied, which pins its limit of 500 entries; names
+  first used after a flood are stored once and then only read. The whitelist cache is emptied once by
+  1,200 paths and still gives the right answers. Five tests that looked only at the time, at the number
+  of keys or at whether there was a result now compare the full result; the two about whitelists also
+  got a key that no entry covers. The elapsed-time limits are unchanged.
+- The test for `onPollutionDetected` and `logger` ran with `logPollution: false`, so the logger was
+  never called, and the test did not notice. There are two tests now: with logging on, both are called
+  once, with the exact report and the exact line; with `logPollution: false`, only the callback is. The
+  tests for `maxDepth` and `maxKeys` in the same file accepted any status from 500 up, so any crash
+  passed; they expect status 500, the exact limit message and a route that does not run
+  (`tests/hppx.edgecases.test.ts`).
+- The shared handler of the core tests filled in `{}` for a missing `req.queryPolluted`, so a request
+  without duplicates could not show that hppx sets that property at all. It now sends the property as
+  it is, and so does the test without a body parser, which also checks that no body is made up. The
+  test named after an option that does not exist (`checkQuery`) is named after `sources` and checks
+  that `req.queryPolluted` is absent (`tests/hppx.test.ts`).
+- The edge-runtime tests check behavior only (`tests/hppx.edgeruntime.test.ts`). One of them searched
+  the source for a single spelling of a `NODE_ENV` condition. In its place, a `logger` fails while
+  every read of `process.env` throws: `next(err)` gets the original error once, both lines are printed
+  exactly, and hppx does not read `process.env` on the way. The test without `process` now checks the
+  same two lines instead of any output that names hppx. The comment in
+  `tests/types/express-augment.test-d.ts` claimed that it protects the built declarations; it says now
+  that it checks the source.
+- New `tests/scripts.release.test.ts`: the shared code of the release scripts, run in a temporary
+  project. It covers the CHANGELOG stub and where it goes, the version bump of both manifests, the
+  exit code and the error output of a failed script, and questions that get no answer.
+- Test comments name the code they refer to instead of line numbers in `src/index.ts`, which had
+  drifted (`hppx`, `hppx.edgecases`, `hppx.whitelist-semantics`, `hppx.coverage` and
+  `hppx.security` in `tests/`).
+
+### Verified
+
+- `npm run verify`: all 7 gates pass on Node 24.22.3, 18.20.8, 20.20.2, 22.24.0 and 26.15.1, each
+  after a clean `npm ci`; `npm test`: 1139/1139, also in random order (`--randomize`, seeds 1533460844
+  and -1743731152); `npm audit`: 0 vulnerabilities.
+- CodeQL 2.27.7 `security-and-quality` suite, run locally on the release tree: 0 results. `actionlint`
+  1.7.12 and `zizmor` 1.30.1 report no findings in the workflows.
+- TypeScript 7.0.2 compiles CommonJS (`.cts`, `.cjs`) and ESM consumers of the packed tarball with 0
+  errors.
+- The packed tarball in a project of its own with Express 5.3.0 and `qs` 6.17.2, through `require()` and
+  `import`, on Node.js 24.22.3, 18.20.8 and 26.15.1: with `strict` and the default query parser,
+  `?role=user&role[x]=1&role[]=admin` is answered with 400 and `["query.role"]`; under the `extended`
+  parser a parameter repeated 21 times is answered with 400, as 20 times is, and with `whitelist` and
+  without `strict` the route gets an array of 21 values; an `async` `logger` that fails leaves the
+  answer as it is, the warning is printed with `console.warn`, and the process exits normally. With
+  0.5.0 each of the three fails.
+
 ## v0.5.0 - $-key-safe expansion, TypeScript 7 CommonJS types & array trimming (2026-09-28)
 
 A minor release with two behavior changes: key expansion no longer creates `$`-prefixed keys (a

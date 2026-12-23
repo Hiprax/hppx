@@ -12,6 +12,12 @@
  *     the `require()` forms from the README;
  *   - `index.mts`: an ESM TypeScript file.
  *
+ * The CommonJS files and the ESM file are compiled as two programs, because the
+ * augmentation of Express's `Request` applies to a whole program: in a shared one,
+ * a property missing from one declaration file is supplied by the other. A third
+ * program holds all three files, as a project that uses both module systems does:
+ * there the two declaration files must agree on the properties of `Request`.
+ *
  * Each file also carries `@ts-expect-error` lines for misuse the types must
  * reject, so the check fails if the declarations become too loose.
  * `skipLibCheck` is off, so an illegal declaration (for example TS2309,
@@ -22,7 +28,7 @@
  * never exists on disk; every other file (TypeScript's lib files, @types) is
  * read from disk. The fixture folder has its own package.json, so the
  * package's self-reference never applies, and the script asserts which
- * declaration file each fixture resolved.
+ * declaration file each fixture resolved and that no program loads another one.
  *
  * Syntactic, global and option diagnostics are reported for every file;
  * semantic diagnostics only for the fixtures and hppx's declaration files, so
@@ -30,7 +36,8 @@
  *
  * Exit codes:
  *   0: every consumer compiles
- *   1: a diagnostic was reported, a fixture resolved the wrong file, or dist/ is missing
+ *   1: a diagnostic was reported, a fixture resolved or a program loaded the wrong file,
+ *      or dist/ is missing
  */
 
 import ts from "typescript";
@@ -64,7 +71,9 @@ const sources: RequestSource[] = DEFAULT_SOURCES;
 const strategy: MergeStrategy = DEFAULT_STRATEGY;
 type Result = SanitizedResult<{ a: string }>;
 declare const req: Request;
-const polluted: Record<string, unknown> | undefined = req.queryPolluted;
+const queryPolluted: Record<string, unknown> | undefined = req.queryPolluted;
+const bodyPolluted: Record<string, unknown> | undefined = req.bodyPolluted;
+const paramsPolluted: Record<string, unknown> | undefined = req.paramsPolluted;
 
 // @ts-expect-error strict must be a boolean
 hppx({ strict: "yes" });
@@ -74,7 +83,7 @@ hppx({ sources: ["cookies"] });
 DANGEROUS_KEYS.add("isAdmin");
 
 export { middleware, fromRequire, viaDefault, viaRequireDefault, cleaned, cleanedViaRequire };
-export { keys, keysViaRequire, sources, strategy, polluted };
+export { keys, keysViaRequire, sources, strategy, queryPolluted, bodyPolluted, paramsPolluted };
 export type { Result };
 `;
 
@@ -109,19 +118,24 @@ const sources: RequestSource[] = DEFAULT_SOURCES;
 const strategy: MergeStrategy = DEFAULT_STRATEGY;
 type Result = SanitizedResult<{ a: string }>;
 declare const req: Request;
-const polluted: Record<string, unknown> | undefined = req.bodyPolluted;
+const queryPolluted: Record<string, unknown> | undefined = req.queryPolluted;
+const bodyPolluted: Record<string, unknown> | undefined = req.bodyPolluted;
+const paramsPolluted: Record<string, unknown> | undefined = req.paramsPolluted;
 
 // @ts-expect-error the ESM entry exports the factory itself, without a default property
 hppx.default({});
 // @ts-expect-error DANGEROUS_KEYS is a ReadonlySet
 DANGEROUS_KEYS.delete("__proto__");
 
-export { middleware, cleaned, keys, sources, strategy, polluted };
+export { middleware, cleaned, keys, sources, strategy };
+export { queryPolluted, bodyPolluted, paramsPolluted };
 export type { Result };
 `;
 
-/** @type {{ file: string, mode: ts.ResolutionMode, expected: string }[]} */
-const fixtures = [
+/** @typedef {{ file: string, mode: ts.ResolutionMode, expected: string }} Fixture */
+
+/** @type {Fixture[]} */
+const commonJsFixtures = [
   {
     file: `${appDir}/index.cts`,
     mode: ts.ModuleKind.CommonJS,
@@ -132,12 +146,18 @@ const fixtures = [
     mode: ts.ModuleKind.CommonJS,
     expected: `${pkgDir}/dist/index.d.cts`,
   },
+];
+/** @type {Fixture[]} */
+const esmFixtures = [
   {
     file: `${appDir}/index.mts`,
     mode: ts.ModuleKind.ESNext,
     expected: `${pkgDir}/dist/index.d.ts`,
   },
 ];
+const fixtures = [...commonJsFixtures, ...esmFixtures];
+// The header says why there are three.
+const programs = [commonJsFixtures, esmFixtures, fixtures];
 
 function readRepoFile(/** @type {string} */ relative) {
   const full = `${root}/${relative}`;
@@ -200,46 +220,52 @@ const host = {
   },
 };
 
-const failures = [];
+/** @type {Set<string>} A set, because the third program repeats what the first two report. */
+const failures = new Set();
 
 for (const { file, mode, expected } of fixtures) {
   const resolved = ts.resolveModuleName("hppx", file, options, host, undefined, undefined, mode)
     .resolvedModule?.resolvedFileName;
   if (resolved !== expected) {
-    failures.push(
+    failures.add(
       `${path.posix.basename(file)} resolved "hppx" to ${resolved ?? "nothing"}, expected ${expected}`,
     );
   }
 }
 
-const program = ts.createProgram(
-  fixtures.map((f) => f.file),
-  options,
-  host,
-);
-const checked = program
-  .getSourceFiles()
-  .filter(
-    (sf) => fixtures.some((f) => f.file === sf.fileName) || sf.fileName.startsWith(`${pkgDir}/`),
-  );
-const diagnostics = [
-  ...program.getOptionsDiagnostics(),
-  ...program.getGlobalDiagnostics(),
-  ...program.getSyntacticDiagnostics(),
-  ...checked.flatMap((sf) => program.getSemanticDiagnostics(sf)),
-];
-for (const d of diagnostics) {
-  const where = d.file
-    ? `${path.posix.relative(virtualRoot, d.file.fileName)}:${d.file.getLineAndCharacterOfPosition(d.start ?? 0).line + 1}`
-    : "(options)";
-  failures.push(`${where} TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`);
+for (const members of programs) {
+  const files = members.map((f) => f.file);
+  const declarations = members.map((f) => f.expected);
+  const program = ts.createProgram(files, options, host);
+  const checked = program
+    .getSourceFiles()
+    .filter((sf) => files.includes(sf.fileName) || sf.fileName.startsWith(`${pkgDir}/`));
+  for (const { fileName } of checked) {
+    if (!files.includes(fileName) && !declarations.includes(fileName)) {
+      failures.add(
+        `the program for ${files.map((f) => path.posix.basename(f)).join(" and ")} also loaded ${path.posix.basename(fileName)}, which can hide a gap in the file it is meant to check`,
+      );
+    }
+  }
+  const diagnostics = [
+    ...program.getOptionsDiagnostics(),
+    ...program.getGlobalDiagnostics(),
+    ...program.getSyntacticDiagnostics(),
+    ...checked.flatMap((sf) => program.getSemanticDiagnostics(sf)),
+  ];
+  for (const d of diagnostics) {
+    const where = d.file
+      ? `${path.posix.relative(virtualRoot, d.file.fileName)}:${d.file.getLineAndCharacterOfPosition(d.start ?? 0).line + 1}`
+      : "(options)";
+    failures.add(`${where} TS${d.code} ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`);
+  }
 }
 
-if (failures.length > 0) {
+if (failures.size > 0) {
   console.error(`[check-dts-consumers] FAIL (TypeScript ${ts.version}):`);
   for (const failure of failures) console.error(`  ${failure}`);
   process.exit(1);
 }
 console.log(
-  `[check-dts-consumers] OK: ${fixtures.length} consumer files compile against dist/index.d.cts and dist/index.d.ts (TypeScript ${ts.version}, ${checked.length} files checked semantically).`,
+  `[check-dts-consumers] OK: ${fixtures.length} consumer files compile against dist/index.d.cts and dist/index.d.ts, separately and together (TypeScript ${ts.version}).`,
 );

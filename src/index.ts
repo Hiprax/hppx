@@ -96,6 +96,21 @@ function readOnlySetOf(keys: Iterable<string>): ReadonlySet<string> {
 const DANGEROUS_KEYS: ReadonlySet<string> = readOnlySetOf(BLOCKED_KEYS);
 
 /**
+ * Returns the descriptor of a data property; `mutable` sets both `writable` and
+ * `configurable`. `Object.defineProperty` also reads the fields a descriptor
+ * inherits: a `get` or `set` that prototype pollution elsewhere in the process put
+ * on `Object.prototype` would make every definition throw. Only then is the
+ * descriptor cut off from its prototype, because defining with one that has no
+ * prototype takes about twice as long.
+ */
+function dataDescriptor(value: unknown, mutable: boolean, enumerable: boolean): PropertyDescriptor {
+  const descriptor = { value, writable: mutable, configurable: mutable, enumerable };
+  return "get" in descriptor || "set" in descriptor
+    ? Object.setPrototypeOf(descriptor, null)
+    : descriptor;
+}
+
+/**
  * Writes `value` as an own, enumerable, writable data property, as `JSON.parse`
  * and object spread do. Every write into an object hppx builds goes through
  * here. Plain assignment to a name the object only inherits consults the
@@ -107,12 +122,7 @@ const DANGEROUS_KEYS: ReadonlySet<string> = readOnlySetOf(BLOCKED_KEYS);
  */
 function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
   if (key in target && !Object.prototype.hasOwnProperty.call(target, key)) {
-    Object.defineProperty(target, key, {
-      value,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
+    Object.defineProperty(target, key, dataDescriptor(value, true, true));
   } else {
     target[key] = value;
   }
@@ -123,6 +133,8 @@ function defineOwn(target: Record<string, unknown>, key: string, value: unknown)
 //   - C1 controls (U+0080..U+009F)
 //   - Unicode bidirectional control characters: U+200E/U+200F (LRM/RLM),
 //     U+202A..U+202E (LRE/RLE/PDF/LRO/RLO), U+2066..U+2069 (LRI/RLI/FSI/PDI)
+//   - U+061C (Arabic letter mark), which completes Unicode's `Bidi_Control` set
+//   - U+2028/U+2029 (line and paragraph separator): some tools read them as line breaks
 //   - U+FEFF (BOM / zero-width no-break space) — typically accidental in keys
 //     and used to bypass naive key-based logic.
 // Rejecting these prevents bypass of downstream key-based logic, log injection,
@@ -130,7 +142,7 @@ function defineOwn(target: Record<string, unknown>, key: string, value: unknown)
 // class contains no quantifiers, so it cannot trigger ReDoS.
 /* eslint-disable no-control-regex -- intentional: this regex must include control characters in order to reject them */
 const FORBIDDEN_KEY_CHARS =
-  /[\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/;
+  /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u2028-\u202E\u2066-\u2069\uFEFF]/;
 /* eslint-enable no-control-regex */
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -142,8 +154,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function sanitizeKey(key: string, maxKeyLength?: number): string | null {
   /* istanbul ignore next */ if (typeof key !== "string") return null;
   if (BLOCKED_KEYS.has(key)) return null;
-  // Reject keys containing ASCII/Unicode control characters or bidirectional
-  // override characters. Subsumes the previous explicit NUL-byte check.
+  // Reject keys containing a control character, a bidirectional control character,
+  // a line or paragraph separator, or a BOM.
   if (FORBIDDEN_KEY_CHARS.test(key)) return null;
   // Prevent excessively long keys that could cause DoS
   /* istanbul ignore next -- defensive: callers always pass maxKeyLength explicitly */
@@ -177,9 +189,9 @@ const pathSegmentCache = new Map<string, string[]>();
  *
  *   1. Every key reaching this function has already passed `sanitizeKey`,
  *      which rejects truly hostile inputs — dangerous keys (`__proto__`,
- *      `prototype`, `constructor`), control characters, bidirectional
- *      override characters, dot/bracket-only patterns, and overly long
- *      strings. The remaining surface is benign syntactic noise.
+ *      `prototype`, `constructor`), the characters of `FORBIDDEN_KEY_CHARS`,
+ *      dot/bracket-only patterns, and overly long strings. The remaining
+ *      surface is benign syntactic noise.
  *
  *   2. Lenient parsing is acceptable defense-in-depth: even if an attacker
  *      crafts unusual bracket placement, every parsed segment is checked
@@ -190,10 +202,8 @@ const pathSegmentCache = new Map<string, string[]>();
  *      before expansion (`hasOperatorSegment`), so expansion cannot create a
  *      MongoDB-style operator key. Different spellings that parse to the same path
  *      (`a` / `a[]` / `a.` / `[a]`, `a.b` / `a[b]`) are combined as duplicates
- *      by `expandObjectPaths`. A structural conflict (one spelling nests keys
- *      under a path that another spelling assigns a value to) still resolves
- *      last-processed-wins, so a value it overwrites is not combined with
- *      later spellings of that path.
+ *      by `expandObjectPaths`, and so is a structural conflict: one spelling
+ *      assigns a value to a path (`a`) and another nests keys under it (`a.b`).
  *
  *   3. Strict grammar enforcement here would be a behavioral change that
  *      could break legitimate users with unusual key shapes, while
@@ -246,10 +256,34 @@ function pushFlat(out: unknown[], value: unknown): void {
 }
 
 /**
+ * Returns the object that keys nested under an expanded value are written into,
+ * or `undefined` when they have to start a new one:
+ *   - a plain object: the object itself. A plain object that is directly the
+ *     value of a key in an expansion result was created by hppx (the caller's
+ *     occur only inside arrays), so writing into it is safe;
+ *   - an array hppx combined whose LAST element is an object hppx created: that
+ *     element. Keys that follow each other therefore stay in one object
+ *     (`a=1&a.b=2&a.c=3` gives `["1", { b: "2", c: "3" }]`);
+ *   - anything else (a scalar, the caller's array, a combined array that ends in
+ *     a value, also when that value is an object of the caller's): `undefined`.
+ */
+function openObject(value: unknown, owned: WeakSet<object>): Record<string, unknown> | undefined {
+  if (isPlainObject(value)) return value;
+  if (!Array.isArray(value) || !owned.has(value)) return undefined;
+  const last: unknown = value[value.length - 1];
+  return isPlainObject(last) && owned.has(last) ? last : undefined;
+}
+
+/**
  * Merges every own key of `source` into `target`; both are plain objects built
- * by key expansion. A key that holds a plain object on both sides is merged one
- * level down; every other key goes through `assignExpanded`, so each write stays
- * guarded and same-leaf duplicates are combined.
+ * by key expansion, and `source` is discarded afterwards. Every value ends up
+ * where it would if both objects had been sent flat, one after the other:
+ *   - nested keys on the incoming side (an object, or the object that leads a
+ *     combined array) go into the open object of the existing value
+ *     (`openObject`), one level down; what follows them in that combined array
+ *     is appended after it;
+ *   - every other key goes through `assignExpanded`, so each write stays guarded
+ *     and duplicates are combined.
  *
  * Iterative on purpose (explicit work stack, no recursion): the overlap of two
  * expanded trees can be far deeper than `maxDepth`, because a single dotted key
@@ -259,7 +293,7 @@ function pushFlat(out: unknown[], value: unknown): void {
 function mergePlainInto(
   target: Record<string, unknown>,
   source: Record<string, unknown>,
-  owned: WeakSet<unknown[]>,
+  owned: WeakSet<object>,
 ): void {
   const stack: [Record<string, unknown>, Record<string, unknown>][] = [[target, source]];
   while (stack.length > 0) {
@@ -267,10 +301,24 @@ function mergePlainInto(
     for (const k of Object.keys(s)) {
       const incoming = s[k];
       const existing = Object.prototype.hasOwnProperty.call(t, k) ? t[k] : undefined;
-      if (isPlainObject(existing) && isPlainObject(incoming)) {
-        stack.push([existing, incoming]);
-      } else {
+      const receiver = openObject(existing, owned);
+      const combined = Array.isArray(incoming) && owned.has(incoming) ? incoming : undefined;
+      const leading: unknown = combined ? combined[0] : incoming;
+      // A combined array can also start with an object of the caller's (an
+      // element of an array it sent): that is a value, never merged into.
+      if (!receiver || !isPlainObject(leading) || (combined && !owned.has(leading))) {
         assignExpanded(t, k, incoming, owned);
+        continue;
+      }
+      stack.push([receiver, leading]);
+      if (!combined) continue;
+      if (Array.isArray(existing)) {
+        for (let i = 1; i < combined.length; i++) existing.push(combined[i]);
+      } else {
+        // `source` is discarded after the merge, so its array can be reused.
+        combined[0] = receiver;
+        owned.add(receiver);
+        defineOwn(t, k, combined);
       }
     }
   }
@@ -278,33 +326,36 @@ function mergePlainInto(
 
 /**
  * Resolves a write of `incoming` to a key that already holds `existing` in an
- * expansion result:
- *   - both plain objects: `incoming` is merged into `existing` (`mergePlainInto`);
- *   - exactly one plain object: a structural conflict, the last-processed value
- *     (`incoming`) wins;
- *   - neither: the same leaf was spelled twice (`a` / `a[]` / `a.` / `[a]`), so
- *     both values are kept, each flattened one level, in an array that
- *     `detectAndReduce` then reports as pollution.
+ * expansion result. The key was sent more than once:
+ *   - `incoming` holds nested keys and `existing` has an open object for them
+ *     (`openObject`): they are merged into that object (`mergePlainInto`). With
+ *     two plain objects this is no duplicate, only two parts of one object;
+ *   - anything else is a duplicate: the same leaf spelled twice (`a` / `a[]` /
+ *     `a.` / `[a]`), or a value and nested keys for the same parameter (`a` and
+ *     `a.b`, in either order). Both sides are kept in key order, each flattened
+ *     one level, in an array that `detectAndReduce` then reports as pollution.
  *
  * `existing` may alias caller-owned data (expansion passes non-plain values
  * through by reference), so the first collision at a leaf builds a NEW array and
  * records it in `owned`; later collisions at that leaf append to it in place,
- * which keeps many colliding spellings linear instead of quadratic.
+ * which keeps many colliding spellings linear instead of quadratic. An object
+ * hppx created is recorded too when it enters such an array: that is how
+ * `openObject` tells it from an object of the caller's in the same array.
  */
-function mergeExpandedValue(
-  existing: unknown,
-  incoming: unknown,
-  owned: WeakSet<unknown[]>,
-): unknown {
-  if (isPlainObject(existing) && isPlainObject(incoming)) {
-    mergePlainInto(existing, incoming, owned);
-    return existing;
+function mergeExpandedValue(existing: unknown, incoming: unknown, owned: WeakSet<object>): unknown {
+  if (isPlainObject(incoming)) {
+    const receiver = openObject(existing, owned);
+    if (receiver) {
+      mergePlainInto(receiver, incoming, owned);
+      return existing;
+    }
+    owned.add(incoming);
   }
-  if (isPlainObject(existing) || isPlainObject(incoming)) return incoming;
   if (Array.isArray(existing) && owned.has(existing)) {
     pushFlat(existing, incoming);
     return existing;
   }
+  if (isPlainObject(existing)) owned.add(existing);
   const out: unknown[] = [];
   pushFlat(out, existing);
   pushFlat(out, incoming);
@@ -321,7 +372,7 @@ function assignExpanded(
   target: Record<string, unknown>,
   key: string,
   value: unknown,
-  owned: WeakSet<unknown[]>,
+  owned: WeakSet<object>,
 ): void {
   if (BLOCKED_KEYS.has(key)) return;
   if (Object.prototype.hasOwnProperty.call(target, key)) {
@@ -332,26 +383,31 @@ function assignExpanded(
 }
 
 /**
- * Expansion-path counterpart of `setIn`. Intermediate segments are walked with
- * the same rules (a dangerous segment aborts the write; a segment that is not an
- * own plain object becomes a fresh `{}`), then the leaf is handed to
- * `assignExpanded`, which guards it and combines same-leaf duplicates instead of
- * overwriting them. Callers guarantee a non-empty `path`.
+ * Expansion-path counterpart of `setIn`: it combines where `setIn` overwrites.
+ * Each intermediate segment is walked into the open object of the value it holds
+ * (`openObject`, own properties only). Where there is none, a fresh `{}` is
+ * written through `assignExpanded`, so a value already there is kept beside it as
+ * a duplicate. The leaf goes through `assignExpanded` as well. A dangerous
+ * segment aborts the write and leaves the objects created before it in place.
+ * Callers guarantee a non-empty `path`.
  */
 function setInExpanded(
   target: Record<string, unknown>,
   path: string[],
   value: unknown,
-  owned: WeakSet<unknown[]>,
+  owned: WeakSet<object>,
 ): void {
   let cur: Record<string, unknown> = target;
   for (let i = 0; i < path.length - 1; i++) {
     const k = path[i]!;
     if (BLOCKED_KEYS.has(k)) return;
-    if (!Object.prototype.hasOwnProperty.call(cur, k) || !isPlainObject(cur[k])) {
-      defineOwn(cur, k, {});
+    const held = Object.prototype.hasOwnProperty.call(cur, k) ? cur[k] : undefined;
+    let next = openObject(held, owned);
+    if (!next) {
+      next = {};
+      assignExpanded(cur, k, next, owned);
     }
-    cur = cur[k] as Record<string, unknown>;
+    cur = next;
   }
   assignExpanded(cur, path[path.length - 1]!, value, owned);
 }
@@ -370,13 +426,52 @@ function hasOperatorSegment(segments: readonly string[]): boolean {
   return segments.some((segment) => segment.startsWith("$"));
 }
 
+/**
+ * Returns the array an expanded object stands for when its keys are exactly
+ * `"0"` to `"n-1"` (n at least 2), and the object itself otherwise.
+ *
+ * `qs` (Express's `extended` query parser and `express.urlencoded({ extended:
+ * true })`) delivers a repeated parameter as an object keyed by position, not as
+ * an array, when it is repeated more often than the parser's array limit, or
+ * when a nested key was sent for it as well. Left as it is, that object would
+ * hide the duplicate from `detectAndReduce`.
+ *
+ * It takes the EXPANDED object, because the keys hppx drops (`constructor`, a key
+ * with a control character, `x.$y`) are gone from it: judged by the raw keys, one
+ * such key would be enough to keep the object from being read as a list. An object
+ * with any other key stays an object: it can be ordinary index or nested
+ * parameters, and nothing in it tells them from a duplicate.
+ *
+ * The array is deliberately not recorded in `owned`: when other spellings of the
+ * same parameter are combined with it, it is treated like the array the parser
+ * delivers for fewer repeats.
+ */
+function listFromIndexKeys(expanded: Record<string, unknown>): unknown {
+  const keys = Object.keys(expanded);
+  if (keys.length < 2 || !keys.every((key, i) => key === String(i))) return expanded;
+  return keys.map((key) => expanded[key]);
+}
+
+/**
+ * Expands the dotted and bracketed keys of `obj`, at every level of plain
+ * objects, into a new nested object. Unwanted keys are dropped, duplicates are
+ * combined (`mergeExpandedValue`), `obj` is never changed.
+ *
+ * With `indexedLists`, a nested object that `obj` already holds becomes, when it
+ * is keyed by index, the array it stands for (`listFromIndexKeys`). Only for input
+ * that `qs` may have parsed: anywhere else such an object can be ordinary data. It
+ * never applies to `obj` itself, whose keys are parameter names, to objects this
+ * expansion creates from a dotted or bracketed key, or inside arrays, which are not
+ * expanded (they are reported as duplicates anyway).
+ */
 function expandObjectPaths(
   obj: Record<string, unknown>,
   maxKeyLength?: number,
   maxDepth = 20,
   currentDepth = 0,
   seen?: WeakSet<object>,
-  owned: WeakSet<unknown[]> = new WeakSet<unknown[]>(),
+  owned: WeakSet<object> = new WeakSet<object>(),
+  indexedLists = false,
 ): Record<string, unknown> {
   if (currentDepth > maxDepth) {
     throw new Error(`Maximum object depth (${maxDepth}) exceeded`);
@@ -400,16 +495,19 @@ function expandObjectPaths(
       const value = obj[rawKey];
 
       // Recursively expand nested objects first
-      const expandedValue = isPlainObject(value)
-        ? expandObjectPaths(
-            value as Record<string, unknown>,
-            maxKeyLength,
-            maxDepth,
-            currentDepth + 1,
-            seenSet,
-            owned,
-          )
-        : value;
+      let expandedValue: unknown = value;
+      if (isPlainObject(value)) {
+        const expanded = expandObjectPaths(
+          value,
+          maxKeyLength,
+          maxDepth,
+          currentDepth + 1,
+          seenSet,
+          owned,
+          indexedLists,
+        );
+        expandedValue = indexedLists ? listFromIndexKeys(expanded) : expanded;
+      }
 
       if (segments && segments.length > 0) {
         setInExpanded(result, segments, expandedValue, owned);
@@ -450,12 +548,7 @@ function setReqPropertySafe(
   try {
     const desc = Object.getOwnPropertyDescriptor(target, key);
     if (!desc || desc.configurable !== false) {
-      Object.defineProperty(target, key, {
-        value,
-        writable: true,
-        configurable: true,
-        enumerable,
-      });
+      Object.defineProperty(target, key, dataDescriptor(value, true, enumerable));
       return true;
     }
     // desc is non-configurable; defineProperty cannot be used.
@@ -512,12 +605,7 @@ function setReqPropertySafe(
  */
 function setInternalFlag(req: Record<string, unknown>, key: string): void {
   try {
-    Object.defineProperty(req, key, {
-      value: true,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
+    Object.defineProperty(req, key, dataDescriptor(true, false, false));
   } catch (_) {
     try {
       req[key] = true;
@@ -707,10 +795,11 @@ function setIn(target: Record<string, unknown>, path: string[], value: unknown):
     const k = path[i]!;
     // Additional prototype pollution protection
     if (BLOCKED_KEYS.has(k)) return;
-    // Descend only into an OWN plain object (same rule as setInExpanded): an
-    // inherited one, such as a plain object planted on Object.prototype by
-    // pollution elsewhere in the process, is shared by every object, and
-    // writing into it would spread request data process-wide.
+    // Descend only into an OWN plain object: an inherited one, such as a plain
+    // object planted on Object.prototype by pollution elsewhere in the process,
+    // is shared by every object, and writing into it would spread request data
+    // process-wide. Any other value is replaced: unlike setInExpanded, this
+    // function overwrites, it never combines.
     if (!Object.prototype.hasOwnProperty.call(cur, k) || !isPlainObject(cur[k])) {
       // Create a new plain object to avoid pollution
       defineOwn(cur, k, {});
@@ -807,19 +896,20 @@ function detectAndReduce(
   // === Detachment invariant ===
   //
   // The single upfront `safeDeepClone` enforces maxKeyLength / maxArrayLength /
-  // maxDepth and produces `cloned`, a tree fully detached from `input`:
+  // maxDepth and produces `cloned`, a tree detached from `input`:
   //
-  //   1. No reference inside `cloned` aliases back into the caller-owned input
-  //      tree. This holds because safeDeepClone walks plain objects and arrays
-  //      recursively and only re-emits primitives / freshly-created containers.
+  //   1. No array or plain object inside `cloned` is one of the caller's. This
+  //      holds because safeDeepClone walks plain objects and arrays recursively
+  //      and re-emits each as a freshly-created container. Any other value (a
+  //      primitive, but also a `Date` or a class instance) is passed on as it is.
   //   2. Cycles in `input` are broken by safeDeepClone's path-stack `WeakSet`
   //      (a node currently on the recursion stack is replaced with `{}` / `[]`
   //      on its second visit), so `cloned` is acyclic.
   //
   // processNode walks `cloned` (NOT `input`) and:
   //   - records `node` (a reference INTO `cloned`) into the polluted tree,
-  //     which is safe precisely because (1) guarantees no caller-owned data
-  //     is exposed via the polluted tree, and
+  //     which is safe precisely because (1) guarantees that the polluted tree
+  //     exposes none of the caller's arrays or plain objects, and
   //   - rebuilds the cleaned output as a fresh structure (objects via the
   //     `out` literal in this function; arrays via `Array.prototype.map`).
   //
@@ -856,9 +946,9 @@ function detectAndReduce(
         // consumers of those signals are not silently bypassed in combine mode.
         //
         // Per the detachment invariant above, `node` is part of `cloned` (NOT
-        // `input`); storing it in the polluted tree therefore cannot leak any
-        // caller-owned reference, and the polluted tree is itself acyclic
-        // because `cloned` is acyclic.
+        // `input`); storing it in the polluted tree therefore cannot leak one of
+        // the caller's arrays or plain objects, and the polluted tree is itself
+        // acyclic because `cloned` is acyclic.
         setIn(polluted, path, node);
         pollutedKeysSet.add(path.join("."));
       }
@@ -1061,6 +1151,37 @@ function validateOptions(options: HppxOptions): void {
   }
 }
 
+/**
+ * Handles the promise a user callback may return, without waiting for it: an
+ * unhandled rejection ends a Node.js process by default. Only real promises
+ * are touched. Calling `then` on any other thenable could start it, as with a
+ * query builder that runs when it is awaited.
+ */
+function catchRejection(result: unknown, onRejected: (reason: unknown) => void): void {
+  // The tag, not `instanceof`: an async function returns the engine's own promise
+  // even where the global `Promise` was replaced.
+  if (Object.prototype.toString.call(result) === "[object Promise]") {
+    (result as Promise<unknown>).catch(onRejected);
+  }
+}
+
+/**
+ * Calls the configured `logger`. If it throws, or returns a promise that is
+ * rejected, `fallback` gets the reason, so what was logged is not lost and a
+ * failing logger cannot break the request or the process.
+ */
+function callLogger(
+  logger: (payload: unknown) => unknown,
+  payload: unknown,
+  fallback: (reason: unknown) => void,
+): void {
+  try {
+    catchRejection(logger(payload), fallback);
+  } catch (err) {
+    fallback(err);
+  }
+}
+
 export default function hppx(options: HppxOptions = {}) {
   // Validate options on middleware creation
   validateOptions(options);
@@ -1095,6 +1216,14 @@ export default function hppx(options: HppxOptions = {}) {
   );
   const activeExcludePaths: readonly string[] = Object.freeze([...excludePaths]);
 
+  // Every warning goes through here: to the logger, or to the console when there
+  // is none or it fails.
+  const notify = (message: string): void => {
+    const toConsole = () => console.warn(message);
+    if (logger) callLogger(logger, message, toConsole);
+    else toConsole();
+  };
+
   return function hppxMiddleware(req: any, res: any, next: ExpressLikeNext) {
     try {
       // Read req.path defensively. Some upstream middleware decorates `req`
@@ -1110,15 +1239,7 @@ export default function hppx(options: HppxOptions = {}) {
         const message = `[hppx] Failed to read req.path during exclusion check; proceeding without path-based exclusion. Underlying error: ${
           pathErr instanceof Error ? pathErr.message : String(pathErr)
         }`;
-        if (logger) {
-          try {
-            logger(message);
-          } catch (_) {
-            console.warn(message);
-          }
-        } else {
-          console.warn(message);
-        }
+        notify(message);
         pathForExclusion = undefined;
       }
       if (shouldExcludePath(pathForExclusion, activeExcludePaths)) return next();
@@ -1126,22 +1247,14 @@ export default function hppx(options: HppxOptions = {}) {
       let anyPollutionDetected = false;
       const allPollutedKeys: string[] = [];
 
-      // Per-request, per-source warning de-dup: don't spam the logger if writes fail
-      // for both the cleaned source and the polluted-tree property on the same request.
+      // This instance logs each warning once per request. The same write can fail again
+      // when `sources` lists a source twice and the request cannot hold the processed
+      // flag: the source is then processed again.
       const warned = new Set<string>();
       const warn = (message: string) => {
         if (warned.has(message)) return;
         warned.add(message);
-        if (logger) {
-          try {
-            logger(message);
-          } catch (_) {
-            // Logger failed; surface via console as a last-resort signal.
-            console.warn(message);
-          }
-        } else {
-          console.warn(message);
-        }
+        notify(message);
       };
 
       for (const source of activeSources) {
@@ -1173,7 +1286,17 @@ export default function hppx(options: HppxOptions = {}) {
           // Preprocess: expand dotted and bracketed keys into nested objects. Only the
           // first pass expands: subsequent instances ignore maxDepth/maxKeyLength
           // (documented option precedence) and only restore their whitelist.
-          const expandedPart = expandObjectPaths(part, maxKeyLength, maxDepth);
+          // In the two sources `qs` may have parsed, the query and an urlencoded body,
+          // nested objects keyed by index are read as the lists they were.
+          const expandedPart = expandObjectPaths(
+            part,
+            maxKeyLength,
+            maxDepth,
+            0,
+            undefined,
+            undefined,
+            source === "query" || (source === "body" && isUrlEncodedContentType(req)),
+          );
 
           // First pass for this request part: reduce arrays and collect polluted
           const { cleaned, pollutedTree, pollutedKeys } = detectAndReduce(expandedPart, {
@@ -1237,22 +1360,15 @@ export default function hppx(options: HppxOptions = {}) {
         // Log pollution detection if enabled
         if (logPollution) {
           const logMessage = `[hppx] HTTP Parameter Pollution detected - ${allPollutedKeys.length} parameter(s) affected: ${allPollutedKeys.join(", ")}`;
-          if (logger) {
-            try {
-              logger(logMessage);
-            } catch (_) {
-              // Fallback to console.warn if logger fails
-              console.warn(logMessage);
-            }
-          } else {
-            console.warn(logMessage);
-          }
+          notify(logMessage);
         }
 
         if (onPollutionDetected) {
-          try {
-            // Determine which sources had pollution
-            for (const source of activeSources) {
+          // Determine which sources had pollution. Each is reported once, also when
+          // `sources` lists it twice, and has its own `try`: a callback that fails for
+          // one of them is still called for the next.
+          for (const source of new Set(activeSources)) {
+            try {
               const pollutedKey = `${source}Polluted`;
               const pollutedData = req[pollutedKey];
               if (pollutedData && Object.keys(pollutedData).length > 0) {
@@ -1260,15 +1376,18 @@ export default function hppx(options: HppxOptions = {}) {
                   k.startsWith(`${source}.`),
                 );
                 if (sourcePollutedKeys.length > 0) {
-                  onPollutionDetected(req, {
+                  const result: unknown = onPollutionDetected(req, {
                     source: source,
                     pollutedKeys: sourcePollutedKeys,
                   });
+                  catchRejection(result, () => {
+                    /* ignore user callback errors */
+                  });
                 }
               }
+            } catch (_) {
+              /* ignore user callback errors */
             }
-          } catch (_) {
-            /* ignore user callback errors */
           }
         }
         if (strict && res && typeof res.status === "function") {
@@ -1290,9 +1409,7 @@ export default function hppx(options: HppxOptions = {}) {
       const error = err instanceof Error ? err : new Error(String(err));
 
       if (logger) {
-        try {
-          logger(error);
-        } catch (logErr) {
+        callLogger(logger, error, (logErr) => {
           // If custom logger fails, surface via console.error so the developer
           // sees their logger bug regardless of NODE_ENV. Using `process.env`
           // directly here would crash in edge runtimes (Cloudflare Workers,
@@ -1300,7 +1417,7 @@ export default function hppx(options: HppxOptions = {}) {
           // undefined or `process.env` may be a throwing Proxy.
           console.error("[hppx] Logger failed:", logErr);
           console.error("[hppx] Original error:", error);
-        }
+        });
       }
 
       // Pass error to next middleware for proper error handling

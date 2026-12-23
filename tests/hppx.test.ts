@@ -13,16 +13,16 @@ function buildApp(opts?: Parameters<typeof hppx>[0]) {
   if (!opts) app.use(hppx(testOpts));
   else app.use(hppx(testOpts));
 
-  const includeQuery = opts?.sources ? opts.sources.includes("query" as any) : true;
   const includeBody = opts?.sources ? opts.sources.includes("body" as any) : true;
   const includeBodyPolluted = includeBody && opts?.sources === undefined;
 
   const handler = (req: any, res: any) => {
     const base: any = {
       query: req.query || {},
+      // No fallback: when hppx did not set the property, the answer does not contain it.
+      queryPolluted: req.queryPolluted,
       body: req.body || {},
     };
-    if (includeQuery) base.queryPolluted = req.queryPolluted || {};
     if (includeBodyPolluted) base.bodyPolluted = req.bodyPolluted || {};
     res.json(base);
   };
@@ -99,9 +99,10 @@ describe("hppx - query handling", () => {
     });
   });
 
-  it("checkQuery=false leaves arrays", async () => {
-    const app = buildApp({ sources: ["body", "params" as any] });
+  it("sources without query leaves arrays in req.query and sets no req.queryPolluted", async () => {
+    const app = buildApp({ sources: ["body", "params"] });
     const res = await request(app).get("/search?title=PhD&firstname=John&firstname=Alice&age=40");
+    expect(res.body).not.toHaveProperty("queryPolluted");
     expect(res.body).toEqual({
       query: { title: "PhD", firstname: ["John", "Alice"], age: "40" },
       body: {},
@@ -166,15 +167,19 @@ describe("hppx - body handling", () => {
     const app = express();
     app.use(hppx({ logPollution: false }));
     app.post("/search", (req, res) => {
+      // No fallbacks: a property that is not set is missing from the answer.
       res.json({
-        query: req.query || {},
-        queryPolluted: req.queryPolluted || {},
+        query: req.query,
+        queryPolluted: req.queryPolluted,
+        body: req.body,
+        bodyPolluted: req.bodyPolluted,
       });
     });
     const res = await request(app)
       .post("/search")
       .set("content-type", "application/x-www-form-urlencoded")
       .send("title=PhD&firstname=John&firstname=Alice&age=40");
+    // The query is processed as always; hppx makes up no body and no polluted tree for it.
     expect(res.body).toEqual({ query: {}, queryPolluted: {} });
   });
 
@@ -268,8 +273,8 @@ describe("hppx - nested and strategies", () => {
 // tell a framework array from an injected one, so T2.1/T2.2 pin that any array in
 // req.params is reduced and reported as pollution, whatever its origin. These
 // tests inject the arrays via a route-level pre-middleware that sets req.params
-// before hppx runs, exercising the shared detection loop at
-// src/index.ts:991-1083 for the "params" source. Real Express 5 splat params are
+// before hppx runs, exercising the shared detection loop for the
+// "params" source. Real Express 5 splat params are
 // pinned in tests/hppx.express5.test.ts ("hppx - Express 5 wildcard (splat) params")
 // and documented in README FAQ 8.
 describe("hppx - req.params end-to-end (C1)", () => {
@@ -318,7 +323,7 @@ describe("hppx - req.params end-to-end (C1)", () => {
       (_req: any, res: any) => res.json({}),
     );
     await request(app).get("/item");
-    // src/index.ts:1104-1118: callback fires once per polluted source; the
+    // The callback fires once per polluted source; the
     // fully-qualified key is "<source>.<key>", so "params.id" here
     expect(events).toEqual([{ source: "params", pollutedKeys: ["params.id"] }]);
   });
@@ -335,7 +340,7 @@ describe("hppx - req.params end-to-end (C1)", () => {
       (_req: any, res: any) => res.json({ ok: true }),
     );
     const res = await request(app).get("/item");
-    // src/index.ts:1123-1130: strict mode short-circuits with 400 before next()
+    // Strict mode short-circuits with 400 before next()
     expect(res.status).toBe(400);
     expect(res.body.code).toBe("HPP_DETECTED");
     expect(res.body.pollutedParameters).toEqual(["params.id"]);

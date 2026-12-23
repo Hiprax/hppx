@@ -10,9 +10,10 @@
  * `strict` mode, the merge strategies and every pollution signal.
  *
  * Combined values keep the order in which the parser presents keys
- * (`Object.keys` order: integer-like keys first, then insertion order). Structural conflicts, where exactly one side
- * is a plain object, keep last-processed-wins semantics (see the C3 tests in
- * `tests/hppx.edgecases.test.ts`).
+ * (`Object.keys` order: integer-like keys first, then insertion order). A structural
+ * conflict, where one spelling assigns the parameter a value and another nests keys
+ * under it (`a` and `a.b`), is combined and reported in the same way: see
+ * `tests/hppx.structural-conflict.test.ts`.
  */
 import express from "express";
 import request from "supertest";
@@ -246,7 +247,7 @@ describe("collision merging never mutates caller-owned data (sanitize)", () => {
   });
 });
 
-describe("the collision path is prototype-safe with outputs identical to the pre-merge expansion (sanitize)", () => {
+describe("the collision path is prototype-safe and writes nothing below a blocked segment (sanitize)", () => {
   // If a regression ever did write through a dangerous key, keep the damage out
   // of the remaining tests in this file.
   afterEach(() => {
@@ -258,11 +259,6 @@ describe("the collision path is prototype-safe with outputs identical to the pre
     input: Record<string, unknown>;
     expected: Record<string, unknown>;
   }[] = [
-    {
-      name: "scalar a then a.__proto__ leaf",
-      input: { a: "1", "a.__proto__": "x" },
-      expected: { a: {} },
-    },
     {
       name: "a.__proto__ as an intermediate segment",
       input: { "a.__proto__.polluted": "x" },
@@ -299,6 +295,27 @@ describe("the collision path is prototype-safe with outputs identical to the pre
       expect(Object.keys(out.a as object)).toEqual(Object.keys(expected.a as object));
     }
     expect((out.a as any)?.polluted).toBeUndefined();
+    expect(({} as any).polluted).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(Object.prototype, "polluted")).toBe(false);
+  });
+
+  // The value and the nested key are two shapes of `a`, so both are kept: the
+  // blocked leaf is dropped and leaves the empty object created for it.
+  it.each([
+    { leaf: "scalar", value: "x" },
+    { leaf: "object", value: { polluted: "yes" } },
+  ])("scalar a then a.__proto__ leaf ($leaf)", ({ value: blockedValue }) => {
+    const out = sanitize<Record<string, unknown>>(
+      { a: "1", "a.__proto__": blockedValue },
+      { mergeStrategy: "combine" },
+    );
+    expect(out).toEqual({ a: ["1", {}] });
+    expect(Object.keys(out)).toEqual(["a"]);
+    const [value, nested] = out.a as [unknown, Record<string, unknown>];
+    expect(value).toBe("1");
+    expect(Object.getPrototypeOf(nested)).toBe(Object.prototype);
+    expect(Object.keys(nested)).toEqual([]);
+    expect(nested.polluted).toBeUndefined();
     expect(({} as any).polluted).toBeUndefined();
     expect(Object.prototype.hasOwnProperty.call(Object.prototype, "polluted")).toBe(false);
   });

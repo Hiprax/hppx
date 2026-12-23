@@ -19,7 +19,7 @@
 - **Multiple merge strategies** — `keepFirst`, `keepLast` (default), `combine`
 - **Enhanced security:**
   - Blocks dangerous keys: `__proto__`, `prototype`, `constructor`
-  - Rejects control, bidirectional-override, and BOM characters in keys (null byte included)
+  - Rejects control characters (null byte included), bidirectional control characters (Arabic letter mark included), line and paragraph separators, and the BOM in keys
   - Rejects malformed keys (dot/bracket-only patterns)
   - Validates key lengths to prevent DoS attacks
   - Limits array sizes to prevent memory exhaustion
@@ -37,6 +37,31 @@
 ```bash
 npm install hppx
 ```
+
+### Upgrading to 0.6.0
+
+Two kinds of request that used to pass unnoticed are now duplicates like any other: hppx reduces and
+reports them, and `strict` answers 400. No option turns this off. FAQ 9 has the details, the
+[CHANGELOG](CHANGELOG.md) the full list.
+
+- **A parameter sent both as a value and with nested keys** (`?a=1&a.b=2`, in either order). With the
+  `simple` query parser (the default of Express 5), or with dotted names, the later form used to replace
+  the earlier one without a report. What to do: send a parameter either as a value or with nested keys,
+  not both. A `whitelist` entry for the nested key (`"a.b"`) now restores nothing while `a` also has a
+  value; an entry for `"a"` restores an array that mixes both forms (FAQ 9).
+- **A long list in a query under the `extended` query parser**: in current releases of Express 5, more
+  than 20 repeats of one parameter, or an index list such as `row[0]` to `row[20]`. The parser delivers
+  it as an object keyed by index, which hppx used to pass on unreported; shorter lists were already
+  treated as duplicates. Some Express 4 releases before 4.22.2 can do the same; 4.22.2 and later deliver
+  an array. What to do: add the parameter to `whitelist` and read it as an array. The same rule catches
+  a repeated parameter that reached hppx as such an object because of a nested key that is dropped (FAQ
+  9).
+
+`whitelist` does not stop `strict` from rejecting the request (FAQ 6): do not use `strict` on a route
+that has to accept such a parameter.
+
+Keys that contain the Arabic letter mark, a line separator or a paragraph separator are now dropped,
+like keys with any other control character (FAQ 4).
 
 ### Upgrading to 0.5.0
 
@@ -121,6 +146,12 @@ request that records the original (pre-reduction, untrimmed even with
 | `body`   | `req.body`            | `req.bodyPolluted`     |
 | `params` | `req.params`          | `req.paramsPolluted`   |
 
+A recorded array holds the values in the order in which hppx combined them, at most `maxArrayLength` of
+them. It can be mixed: for a parameter that arrived both as a value and with nested keys, `?a=1&a.b=2`,
+`req.queryPolluted` is `{ a: ["1", { b: "2" }] }`. If the nested key is repeated as well
+(`?a=1&a.b=2&a.b=3`), the tree is `{ a: ["1", { b: ["2", "3"] }] }`, and the pollution log,
+`onPollutionDetected` and the `strict` answer name both `query.a.b` and `query.a` (FAQ 9).
+
 These properties are typed via a TypeScript module augmentation included in
 the published types — no extra import is needed.
 
@@ -138,18 +169,18 @@ Creates an Express-compatible middleware. Applies sanitization to each selected 
 
 **Whitelist & Strategy:**
 
-| Option          | Type                                     | Default      | Description                                                                                                                                                                                                                        |
-| --------------- | ---------------------------------------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `whitelist`     | `string[] \| string`                     | `[]`         | Keys allowed to remain as arrays. Supports exact dot-notation (`"user.tags"`), leaf matching (`"tags"` matches any path ending in `tags`), and prefix/subtree matching (`"user"` whitelists every key under the `user.*` subtree). |
-| `mergeStrategy` | `'keepFirst' \| 'keepLast' \| 'combine'` | `'keepLast'` | How to reduce duplicate/array parameters when not whitelisted. `keepFirst` takes the first value, `keepLast` takes the last, `combine` flattens all values into a single array.                                                    |
+| Option          | Type                                     | Default      | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| --------------- | ---------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `whitelist`     | `string[] \| string`                     | `[]`         | Keys allowed to remain as arrays. Supports exact dot-notation (`"user.tags"`), leaf matching (`"tags"` matches any path ending in `tags`), and prefix/subtree matching (`"user"` whitelists every key under the `user.*` subtree). When a parameter arrives both as a value and with nested keys, an entry for the parameter (`"a"`) restores an array that mixes both, and an entry for a nested key (`"a.b"`) restores nothing (FAQ 9). `strict` still rejects a whitelisted duplicate (FAQ 6). |
+| `mergeStrategy` | `'keepFirst' \| 'keepLast' \| 'combine'` | `'keepLast'` | How to reduce duplicate/array parameters when not whitelisted. `keepFirst` takes the first value, `keepLast` takes the last, `combine` flattens all values into a single array.                                                                                                                                                                                                                                                                                                                   |
 
 **Source Selection:**
 
-| Option                 | Type                                   | Default                       | Description                                                                                                                                           |
-| ---------------------- | -------------------------------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sources`              | `Array<'query' \| 'body' \| 'params'>` | `['query', 'body', 'params']` | Which request parts to sanitize.                                                                                                                      |
-| `checkBodyContentType` | `'urlencoded' \| 'any' \| 'none'`      | `'urlencoded'`                | When to process `req.body`. `urlencoded` only processes URL-encoded bodies, `any` processes all content types, `none` skips body processing entirely. |
-| `excludePaths`         | `string[]`                             | `[]`                          | Paths to exclude from sanitization. Supports `*` wildcard suffix (e.g., `"/assets*"`).                                                                |
+| Option                 | Type                                   | Default                       | Description                                                                                                                                                                                                                                                          |
+| ---------------------- | -------------------------------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sources`              | `Array<'query' \| 'body' \| 'params'>` | `['query', 'body', 'params']` | Which request parts to sanitize.                                                                                                                                                                                                                                     |
+| `checkBodyContentType` | `'urlencoded' \| 'any' \| 'none'`      | `'urlencoded'`                | When to process `req.body`. `urlencoded` only processes URL-encoded bodies, `any` processes all content types, `none` skips body processing entirely. A body whose top level is an array (possible in JSON) is never processed, also with `any`.                     |
+| `excludePaths`         | `string[]`                             | `[]`                          | Paths to exclude from sanitization. Supports `*` wildcard suffix (e.g., `"/assets*"`). Compared with `req.path`, which is relative to the mount point: with `app.use("/api", hppx({ ... }))`, or in a router mounted at `/api`, write `"/public"` for `/api/public`. |
 
 **Security Limits (DoS Protection):**
 
@@ -166,14 +197,14 @@ Creates an Express-compatible middleware. Applies sanitization to each selected 
 
 **Behavior & Callbacks:**
 
-| Option                | Type                              | Default | Description                                                                                                                                                                                                                                                                                                                          |
-| --------------------- | --------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `trimValues`          | `boolean`                         | `false` | Trim whitespace from every string in the sanitized output, including elements of arrays kept by `combine` or `whitelist`. `req.*Polluted` keeps the original values.                                                                                                                                                                 |
-| `preserveNull`        | `boolean`                         | `true`  | Preserve `null` values in the output.                                                                                                                                                                                                                                                                                                |
-| `strict`              | `boolean`                         | `false` | Immediately respond with HTTP 400 when pollution is detected. Response includes `error`, `message`, `pollutedParameters`, and `code` (`"HPP_DETECTED"`) fields.                                                                                                                                                                      |
-| `onPollutionDetected` | `(req, info) => void`             | —       | Callback fired on pollution detection. Called **once per polluted source** (e.g., fires twice if both query and body are polluted). `info` contains `{ source: RequestSource, pollutedKeys: string[] }`.                                                                                                                             |
-| `logger`              | `(err: Error \| unknown) => void` | —       | Custom logger for errors and pollution warnings. Receives `string` for pollution warnings and `Error` for caught errors. Falls back to `console.warn`/`console.error` if the logger throws. Without a `logger`, pollution warnings go to `console.warn` and hppx does not log errors itself (see [Error Handling](#error-handling)). |
-| `logPollution`        | `boolean`                         | `true`  | Enable automatic logging when pollution is detected.                                                                                                                                                                                                                                                                                 |
+| Option                | Type                              | Default | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| --------------------- | --------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `trimValues`          | `boolean`                         | `false` | Trim whitespace from every string in the sanitized output, including elements of arrays kept by `combine` or `whitelist`. `req.*Polluted` keeps the original values.                                                                                                                                                                                                                                                                                                                     |
+| `preserveNull`        | `boolean`                         | `true`  | Preserve `null` values in the output. `false` turns them into `undefined`, except inside an array that `whitelist` restores: it keeps its `null` values.                                                                                                                                                                                                                                                                                                                                 |
+| `strict`              | `boolean`                         | `false` | Respond with HTTP 400 when pollution is detected; the route does not run. Response includes `error`, `message`, `pollutedParameters`, and `code` (`"HPP_DETECTED"`) fields.                                                                                                                                                                                                                                                                                                              |
+| `onPollutionDetected` | `(req, info) => void`             | —       | Callback fired on pollution detection. Called **once per polluted source** (e.g., fires twice if both query and body are polluted), except for a source whose duplicates were all restored by `whitelist` (FAQ 7). `info` contains `{ source: RequestSource, pollutedKeys: string[] }`. It is not awaited. If it throws, or returns a promise that is rejected, the failure is ignored: the callback is still called for the next source, and the answer to the request does not change. |
+| `logger`              | `(err: Error \| unknown) => void` | —       | Custom logger for errors and pollution warnings. Receives `string` for pollution warnings and `Error` for caught errors. Falls back to `console.warn`/`console.error` if the logger throws or returns a promise that is rejected (an `async` logger that fails). It is not awaited. Without a `logger`, pollution warnings go to `console.warn` and hppx does not log errors itself (see [Error Handling](#error-handling)).                                                             |
+| `logPollution`        | `boolean`                         | `true`  | Enable automatic logging when pollution is detected.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 ---
 
@@ -183,11 +214,12 @@ Creates an Express-compatible middleware. Applies sanitization to each selected 
 function sanitize<T extends Record<string, unknown>>(input: T, options?: SanitizeOptions): T;
 ```
 
-Sanitize a plain object using the same rules as the middleware.
+Sanitize a plain object using the same rules as the middleware, with one exception: `sanitize()` never
+reads an object keyed by index as a list (FAQ 9).
 
-**Return shape:** `sanitize()` returns **only** the cleaned object — the
-same shape as `input`, with arrays reduced according to the chosen merge
-strategy. It does **not** return the internal `SanitizedResult`
+**Return shape:** `sanitize()` returns **only** the cleaned object: dotted and
+bracketed keys expanded, unwanted keys dropped, and arrays reduced according to
+the chosen merge strategy. It does **not** return the internal `SanitizedResult`
 (`{ cleaned, pollutedTree, pollutedKeys }`); polluted-tree data is
 deliberately discarded. If you need access to the polluted tree or polluted
 keys, use the middleware factory `hppx()` and read `req.queryPolluted` /
@@ -367,9 +399,12 @@ app.use("/api", router);
 When the same source (`query` / `body` / `params`) has already been processed by an
 earlier `hppx()` instance on the same request, a subsequent `hppx()` only applies its
 own **`whitelist`** — used to restore additional whitelisted entries from the
-polluted tree the first middleware already collected. Every other option on the
-later instance is **silently ignored for that source** because the source is no
-longer available in its original (un-reduced) form.
+polluted tree the first middleware already collected. Its own `sources`,
+`checkBodyContentType` and `excludePaths` still decide whether it looks at the source
+at all: to restore values in a JSON body, for example, the later instance needs
+`checkBodyContentType: "any"` as well. Every other option on the later instance is
+**silently ignored for that source** because the source is no longer available in its
+original (un-reduced) form.
 
 The options ignored on subsequent middleware (per-source) are:
 
@@ -378,13 +413,16 @@ The options ignored on subsequent middleware (per-source) are:
 - `trimValues`, `preserveNull`
 - `strict` (will **not** trigger HTTP 400 if the earlier middleware already cleaned the source)
 - `onPollutionDetected`, `logger`, `logPollution`
-- `excludePaths` is checked per-instance (independent of the processed flag), but
-  if the source was already processed, only whitelist restoration runs.
 
 Whitelisted values that a later instance restores follow the **first** instance's `trimValues`:
 they are trimmed when the instance that processed the source trims, and left as they arrived
 otherwise. (If the request object refuses the internal flag that records the setting, restored
 values stay untrimmed.)
+
+Each source is sanitized once per request. If other code replaces it after that, for example by
+assigning a new `req.body`, no later `hppx()` sanitizes the new value, and a later instance that
+whitelists a parameter recorded in the first pass still restores it, over the new value. Put middleware
+that replaces a source before the first `hppx()`.
 
 **Footgun example:**
 
@@ -435,20 +473,25 @@ app.use(
 
 ### What hppx Protects Against
 
-| Threat                            | Protection                                                                                                                                                                                                                                                                                                                                                                         |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Parameter pollution**           | Duplicate parameters, including a parameter repeated under alternate key spellings, are reduced to a single value via the chosen merge strategy                                                                                                                                                                                                                                    |
-| **Alternate-syntax duplicates**   | Spellings that expand to the same key (`a` / `a[]` / `a.` / `[a]`, `a.b` / `a[b]`) are combined and reported as duplicates, so `strict` mode rejects them. A structural conflict (one spelling assigns a value directly to a key, another nests keys under it) is not reported and replaces the earlier value, which is then not combined with later spellings of that key (FAQ 9) |
-| **Prototype pollution**           | `__proto__`, `constructor`, `prototype` keys are blocked at every processing level, from a private list that other code cannot change (the exported `DANGEROUS_KEYS` is a copy for inspection)                                                                                                                                                                                     |
-| **`$` keys created by expansion** | Key expansion never creates a key that starts with `$`: `password[$ne]=x` or `password.$ne=x` is dropped instead of becoming `{ password: { $ne: "x" } }`. Keys that the parser or a JSON body already nested are passed through (FAQ 11)                                                                                                                                          |
-| **DoS via deep nesting**          | `maxDepth` limit throws error on excessive nesting                                                                                                                                                                                                                                                                                                                                 |
-| **DoS via key flooding**          | `maxKeys` limit throws error when key count is exceeded                                                                                                                                                                                                                                                                                                                            |
-| **DoS via large arrays**          | `maxArrayLength` truncates arrays before processing                                                                                                                                                                                                                                                                                                                                |
-| **DoS via long keys**             | `maxKeyLength` silently drops excessively long keys                                                                                                                                                                                                                                                                                                                                |
-| **Null-byte injection**           | Keys containing `\u0000` are silently dropped                                                                                                                                                                                                                                                                                                                                      |
-| **Control / bidi key chars**      | Keys containing ASCII / C1 control characters (`\x00`-`\x1F`, `\x7F`-`\x9F`) or Unicode bidirectional override characters (LRM/RLM, LRE/RLE/PDF/LRO/RLO, LRI/RLI/FSI/PDI, BOM) are dropped                                                                                                                                                                                         |
-| **Frozen or poisoned prototype**  | hppx writes own data properties, so `Object.freeze(Object.prototype)` or an inherited setter cannot make a key such as `toString` fail the request or divert its value (with Express's default query parser; FAQ 10)                                                                                                                                                               |
-| **Malformed keys**                | Keys consisting only of dots/brackets (e.g., `"..."`, `"[["`) are dropped                                                                                                                                                                                                                                                                                                          |
+These protections cover what the query and body parsers hand to hppx. An `extended` parser can hide some
+duplicates before hppx sees them: see [What hppx Does NOT Protect Against](#what-hppx-does-not-protect-against).
+
+| Threat                            | Protection                                                                                                                                                                                                                                                                                                                                                 |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Parameter pollution**           | Duplicate parameters, including a parameter repeated under alternate key spellings, are reduced via the chosen merge strategy, recorded and reported.                                                                                                                                                                                                      |
+| **Alternate-syntax duplicates**   | Spellings that expand to the same key (`a` / `a[]` / `a.` / `[a]`, `a.b` / `a[b]`) are combined and reported as duplicates, so `strict` mode rejects them (FAQ 9)                                                                                                                                                                                          |
+| **A value plus nested keys**      | A parameter sent both as a value and with nested keys (`a=1&a.b=2`, in either order) is a duplicate too: both are combined and reported, and `strict` mode rejects the request (FAQ 9)                                                                                                                                                                     |
+| **Lists that arrive as objects**  | The `extended` parser can deliver a list, a long one for example, as an object keyed by index. In queries and urlencoded bodies hppx reads such an object as the array it stands for, so it is reduced, reported and rejected like any other list (FAQ 9)                                                                                                  |
+| **Prototype pollution**           | `__proto__`, `constructor`, `prototype` keys are blocked at every processing level, from a private list that other code cannot change (the exported `DANGEROUS_KEYS` is a copy for inspection)                                                                                                                                                             |
+| **`$` keys created by expansion** | Key expansion never creates a key that starts with `$`: `password[$ne]=x` or `password.$ne=x` is dropped instead of becoming `{ password: { $ne: "x" } }`. Keys that the parser or a JSON body already nested are passed through (FAQ 11)                                                                                                                  |
+| **DoS via deep nesting**          | `maxDepth` limit throws error on excessive nesting                                                                                                                                                                                                                                                                                                         |
+| **DoS via key flooding**          | `maxKeys` limit throws error when key count is exceeded                                                                                                                                                                                                                                                                                                    |
+| **DoS via large arrays**          | `maxArrayLength` truncates arrays before processing                                                                                                                                                                                                                                                                                                        |
+| **DoS via long keys**             | `maxKeyLength` silently drops excessively long keys                                                                                                                                                                                                                                                                                                        |
+| **Null-byte injection**           | Keys containing `\u0000` are silently dropped                                                                                                                                                                                                                                                                                                              |
+| **Control / bidi key chars**      | Keys containing ASCII / C1 control characters (`\x00`-`\x1F`, `\x7F`-`\x9F`), Unicode bidirectional control characters (Arabic letter mark, LRM/RLM, LRE/RLE/PDF/LRO/RLO, LRI/RLI/FSI/PDI), the line or paragraph separator (U+2028, U+2029), or the BOM are dropped (FAQ 4)                                                                               |
+| **Frozen or poisoned prototype**  | hppx writes own data properties, so `Object.freeze(Object.prototype)` or an inherited setter cannot make a key such as `toString` fail the request or divert its value. A `get` or `set` planted on `Object.prototype` after hppx is loaded cannot fail the request or keep a duplicate in place. Both hold with Express 5's default query parser (FAQ 10) |
+| **Malformed keys**                | Keys of two or more characters that are only dots/brackets (e.g., `"..."`, `"[["`) are dropped                                                                                                                                                                                                                                                             |
 
 ### Production Configuration
 
@@ -483,8 +526,8 @@ getter. After the middleware runs, `req.query` reflects the cleaned value (e.g.
 If a downstream layer makes `req.query` non-configurable AND non-writable before hppx
 runs (uncommon), hppx will not silently leave the polluted value in place — it will
 emit a warning via the configured `logger` (or `console.warn` if none is provided) so
-the misconfiguration is visible. The warning is de-duplicated per request and per
-source.
+the misconfiguration is visible. An instance logs such a warning at most once per request
+and property.
 
 ### What hppx Does NOT Protect Against
 
@@ -503,6 +546,17 @@ hppx is not a complete security solution. You still need:
   `String(req.query.email)`). With Mongoose,
   [`sanitizeFilter`](https://mongoosejs.com/docs/api/mongoose.html) wraps objects with `$`-prefixed
   keys in `$eq`, and `mongoose.trusted()` marks the operators your own code adds
+
+**Some duplicates under the `extended` parsers stay undetected.** Express's `extended` query parser and
+`express.urlencoded({ extended: true })` can turn a mix of repeats, index parameters and nested keys for
+one parameter into an object. With current versions of `qs`, the parser behind both, that object is
+identical to what ordinary index and nested parameters produce, so hppx cannot tell the two apart: it
+passes the object on and reports nothing. Versions before 6.15.0 hide more duplicates than later ones.
+Where `strict` mode has to catch every duplicate in a query or a form, keep the `simple` query parser
+(the default of Express 5; in Express 4, set it with `app.set("query parser", "simple")`) and parse forms
+with `express.urlencoded({ extended: false })`. With these two, names that differ only in a bracketed
+index are different parameters, not a list: hppx turns them into an object keyed by index and does not
+report them. With any parser, a key that hppx drops may go unreported (FAQ 4 and 11).
 
 ---
 
@@ -524,7 +578,8 @@ second one only applies its own `whitelist` — to restore additional fields out
 of the polluted tree the first instance already collected. All other options
 (`mergeStrategy`, `strict`, `onPollutionDetected`, limits, etc.) on the second
 instance are silently ignored for any source the first instance already
-processed. See **Multi-Middleware Stacking → Option Precedence** above for the
+processed; only its `sources`, `checkBodyContentType` and `excludePaths` still
+decide whether it looks at that source at all. See **Multi-Middleware Stacking → Option Precedence** above for the
 full list. Configure `strict: true`, callbacks, and limits on the **first**
 `hppx()` that processes the source — typically the global middleware.
 
@@ -535,16 +590,19 @@ unusual downstream layer makes `req.query` non-configurable AND non-writable
 before hppx runs, hppx will emit a warning via the configured `logger` (or
 `console.warn`) instead of silently leaving the polluted array in place.
 
-**4. Control / bidirectional override characters in keys are rejected.**
+**4. Control, bidirectional and line-separator characters in keys are rejected.**
 Keys containing ASCII / C1 control characters (`\x00`-`\x1F`, `\x7F`-`\x9F`),
-Unicode bidirectional override characters (LRM/RLM, LRE/RLE/PDF/LRO/RLO,
-LRI/RLI/FSI/PDI), or BOM (`\uFEFF`) are silently dropped. This prevents
-log-injection / DB-corruption tricks that use invisible control characters
-to disguise key names.
+Unicode bidirectional control characters (the Arabic letter mark U+061C, LRM/RLM,
+LRE/RLE/PDF/LRO/RLO, LRI/RLI/FSI/PDI), the line separator (U+2028), the paragraph
+separator (U+2029), or the BOM (`\uFEFF`) are silently dropped. This prevents
+log-injection / DB-corruption tricks that use these characters to disguise key
+names or to forge a line in a log. Other invisible characters, such as the
+zero-width space and the zero-width joiners, stay accepted because real names use
+them, and values are not checked.
 
 **5. `sanitize()` returns only the cleaned object.**
-The standalone `sanitize()` function returns the same shape as its input, with
-arrays reduced. It does **not** return `{cleaned, pollutedTree, pollutedKeys}`
+The standalone `sanitize()` function returns the cleaned object itself, with keys
+expanded and arrays reduced. It does **not** return `{cleaned, pollutedTree, pollutedKeys}`
 — if you need the polluted tree, use the middleware factory `hppx()` and read
 `req.queryPolluted` / `req.bodyPolluted` / `req.paramsPolluted`. Middleware-only
 options (`sources`, `excludePaths`, `strict`, callbacks, etc.) are silently
@@ -556,18 +614,21 @@ These two concerns are deliberately independent:
 
 - **`whitelist`** controls what happens _after_ reduction. Whitelisted keys have their raw
   arrays (with their strings trimmed when `trimValues` is on) moved back from the polluted tree
-  into `req.query` (etc.) and are pruned from `req.queryPolluted`. The route handler sees the original multi-value array for whitelisted
-  keys — they are not further reduced.
+  into `req.query` (etc.) and are pruned from `req.queryPolluted`. The route handler sees the original
+  multi-value array for whitelisted keys (at most `maxArrayLength` values) — they are not further
+  reduced. Restoration does not look inside a recorded array, so a key inside one is not restored:
+  `a.b` while `a` also arrived as a value (FAQ 9), or `items.tags` where `items` is an array of objects.
 - **`strict`** and **`logPollution`** are driven by pre-restoration data — the `pollutedKeys`
-  set returned by `detectAndReduce` captures every parameter that arrived duplicated on the
-  wire (except the structural conflicts described in FAQ 9), regardless of whitelist
-  configuration. Because `anyPollutionDetected` is set from
-  that pre-restoration snapshot, a whitelisted key that arrives duplicated on the wire still
-  causes `strict: true` to return HTTP 400 and `logPollution: true` to emit a warning.
+  set returned by `detectAndReduce` captures every duplicate hppx detects, regardless of whitelist
+  configuration (what it cannot detect is described in
+  [What hppx Does NOT Protect Against](#what-hppx-does-not-protect-against)). Because
+  `anyPollutionDetected` is set from that pre-restoration snapshot, a whitelisted key that arrives
+  duplicated on the wire still causes `strict: true` to return HTTP 400 and `logPollution: true` to
+  emit a warning.
 
 If you need certain keys to carry multiple values without triggering strict mode, do not use
-`strict: true` in combination with `whitelist` for those keys — or handle those keys in a
-separate, non-strict middleware.
+`strict: true` in combination with `whitelist` for those keys: use a non-strict `hppx()` on the routes
+that accept them, and make sure that no strict instance runs on those routes.
 
 **7. `onPollutionDetected` and `req.*Polluted` reflect the post-restoration state.**
 
@@ -575,14 +636,18 @@ After `detectAndReduce` collects all duplicated keys, `moveWhitelistedFromPollut
 whitelisted entries back into `req.query` (etc.) and prunes them from `req.queryPolluted`.
 Two consequences:
 
-- `req.queryPolluted` (and `req.bodyPolluted`, `req.paramsPolluted`) never contains whitelisted
-  keys — they have already been moved back to the main request object.
+- A whitelisted array is no longer in `req.queryPolluted` (or `req.bodyPolluted`,
+  `req.paramsPolluted`): it has been moved back to the main request object. Restoration does not look
+  inside a recorded array, though: with `whitelist: ["a.b"]`, `?a=1&a.b=2&a.b=3` leaves the values of `a.b` in
+  the array recorded for `a` (FAQ 9).
 - `onPollutionDetected` is invoked only when `req.queryPolluted` is **non-empty** after
   restoration. If _all_ polluted keys are whitelisted, the polluted tree is `{}` after
   restoration and the callback is **not** called (even though `logPollution` still fires for
-  the wire-level signal). If _some_ (but not all) keys are whitelisted, the callback fires for
-  that source — and its `info.pollutedKeys` array contains **all** pre-restoration polluted
-  keys (both whitelisted and non-whitelisted ones).
+  the wire-level signal). If anything is left in the polluted tree, the callback fires for that
+  source, and its `info.pollutedKeys` array contains **all** pre-restoration polluted keys (both
+  whitelisted and non-whitelisted ones). Restoring an array also takes along the duplicates recorded
+  inside it: with `whitelist: ["a"]`, `?x.a=1&x.a.b=2&x.a.b=3` restores the array of `x.a`, nothing is
+  left, and the callback is not called, although no entry covers `x.a.b`.
 
 **8. Express 5 wildcard route params are arrays.**
 
@@ -612,7 +677,9 @@ hppx expands dotted and bracketed keys into nested objects before it looks for d
 spellings that expand to the same path count as a repeated parameter: `a`, `a[]`, `a.` and `[a]`
 all name `a`; `a.b`, `a[b]` and a nested `{ a: { b: ... } }` all name `a.b`. This matters most under
 Express 5's default `"simple"` query parser, which keeps `?a=1&a[]=2` as two separate keys (`a` and
-`a[]`), but it applies to every source and to `sanitize()`.
+`a[]`), but it applies to every source and to `sanitize()`. It does not reach into arrays in the input:
+the keys of objects inside them are neither expanded nor combined, although dangerous and malformed keys
+are still dropped there.
 
 - The values are combined into one array, which is then treated like any duplicate: the merge
   strategy reduces it (for `?a=1&a[]=2`, `keepLast` gives `"2"`, `keepFirst` gives `"1"` and
@@ -630,11 +697,67 @@ Express 5's default `"simple"` query parser, which keeps `?a=1&a[]=2` as two sep
   the combined array adds a nesting level (an exact duplicate at that depth already did).
 - Plain objects reached through different spellings are merged instead of the later one
   replacing the earlier: `{ "a.b": "1", a: { c: "2" } }` gives `{ a: { b: "1", c: "2" } }`.
-- A structural conflict is not a duplicate. When one spelling assigns a value directly to a key
-  and another nests keys under it (`a` and `a.b`), the last-processed shape wins:
-  `{ a: "1", "a.b": "2" }` gives `{ a: { b: "2" } }`, the reverse key order gives `{ a: "1" }`. The
-  conflict is not reported, and the value it replaces is not combined with later spellings of the
-  same key, so the outcome depends on key order.
+- A value and nested keys for the same parameter are a duplicate as well, and so is a list that arrives
+  as an object keyed by index. Both rules are new in 0.6.0 and described below.
+
+_A value plus nested keys._ When one spelling assigns a value to a key and another nests keys under it
+(`a` and `a.b`, in either order), both go into the combined array, in key order. Nested keys that follow
+each other stay in one object: `?a=1&a.b=2&a.c=3` is recorded as `["1", { b: "2", c: "3" }]`. With
+Express 5's default query parser:
+
+| Request                             | `keepLast` (default) | `keepFirst`         | `combine`, and `req.queryPolluted`        | `strict` answers 400 with  |
+| ----------------------------------- | -------------------- | ------------------- | ----------------------------------------- | -------------------------- |
+| `?a=1&a.b=2`                        | `{ a: { b: "2" } }`  | `{ a: "1" }`        | `{ a: ["1", { b: "2" }] }`                | `["query.a"]`              |
+| `?a.b=2&a=1`                        | `{ a: "1" }`         | `{ a: { b: "2" } }` | `{ a: [{ b: "2" }, "1"] }`                | `["query.a"]`              |
+| `?role=user&role[x]=1&role[]=admin` | `{ role: "admin" }`  | `{ role: "user" }`  | `{ role: ["user", { x: "1" }, "admin"] }` | `["query.role"]`           |
+| `?a=1&a.b=2&a.b=3`                  | `{ a: { b: "3" } }`  | `{ a: "1" }`        | `{ a: ["1", { b: ["2", "3"] }] }`         | `["query.a.b", "query.a"]` |
+
+No option switches this off. What follows from it:
+
+- `strict` rejects a request that sends both forms, such as `?a=1&a.b=2`. Send one form only.
+- `keepFirst` and `combine` give other results than before 0.6.0, when the later form silently replaced
+  the earlier one under every strategy. `keepLast` still gives the later form. Its result can differ
+  from earlier versions where the two forms meet inside a nested object (in a JSON body, in
+  `sanitize()`, or nested by an `extended` parser), where an empty array takes part, where the value is
+  a list that arrives as an object (below), or where a whitelist or a limit below applies.
+- `whitelist: ["a"]` restores the mixed array: `?a=1&a.b=2` gives `{ a: ["1", { b: "2" }] }`.
+- `whitelist: ["a.b"]` restores nothing while `a` also has a value: `?a=1&a.b=2&a.b=3` gives
+  `{ a: { b: "3" } }`. Without `a=1` it gives `{ a: { b: ["2", "3"] } }`.
+- The array counts as one level for `maxDepth`: with `maxDepth: 1`, `?a.b=2` passes and `?a=1&a.b=2`
+  throws the depth error.
+- `maxArrayLength` can cut the later form: with `maxArrayLength: 1`, `?a=1&a.b=2` gives `{ a: "1" }`,
+  also under `keepLast`.
+- `maxKeys` counts the keys of every object in the array, also of one that a later value replaces under
+  `keepLast`: with `maxKeys: 2`, `?a.b=1&a.c=2&a=3` throws the key-count error.
+
+Under the `extended` parser, `qs` builds the mixed array itself for a value plus a bracketed nested key
+(`?a=1&a[b]=2`; in the reverse order from `qs` 6.15.0 on), so `strict` rejected that request before 0.6.0
+as well. The change mainly affects the default `simple` parser and dotted keys.
+
+_A list that arrives as an object._ `qs` parses the query under `extended` and the body under
+`express.urlencoded({ extended: true })`. It can deliver the values of one parameter as an object keyed by
+index instead of an array:
+
+- In a query, for a long list. In current releases of Express 5 that is more than 20 values, repeated
+  (`ids=...` 21 times) or sent as an index list (`row[0]` to `row[20]`). Some Express 4 releases before
+  4.22.2 can do the same; 4.22.2 and later deliver an array.
+- In a query or an urlencoded body, for a repeated parameter that also has a nested key. If hppx or the
+  parser then drops that key, as in `?r=1&r=2&r[constructor]=x`, only the repeats are left.
+
+hppx reads a nested object as the array of its values when its keys, once the unwanted ones are dropped,
+are exactly `0` to `n-1` in order (at least two). 21 values are therefore treated like 20: reduced,
+reported, and rejected by `strict`.
+
+- This applies to the query and to urlencoded bodies. JSON bodies, `req.params` and `sanitize()` are left
+  alone, because such an object can be ordinary data there. So are top-level parameters named `0`, `1` and
+  so on, objects inside an array (that array is reported anyway), and the objects hppx itself builds from
+  dotted or bracketed keys.
+- A custom query parser that never builds arrays is affected from two entries: if it returns
+  `{ r: { 0: "a", 1: "b" } }`, `r` is a duplicate.
+- `whitelist` restores an array, where the route used to get the object, with at most `maxArrayLength`
+  values (1000 by default).
+- Some mixes still arrive as an object that hppx cannot recognize: see
+  [What hppx Does NOT Protect Against](#what-hppx-does-not-protect-against).
 
 **10. hppx works with a frozen `Object.prototype`.**
 Freezing `Object.prototype` (a common prototype-pollution mitigation) makes every inherited
@@ -643,7 +766,13 @@ writes each key of the objects it builds as an own data property, the way `JSON.
 `?toString=1` or `?valueOf=a&valueOf=b` are sanitized like any other key. Before 0.4.0 such a
 request failed with a `TypeError` (a 500 in Express) whenever `Object.prototype` was frozen.
 This covers hppx's own processing: Express's `extended` query parser (`qs`) makes the same
-assignment itself and fails before hppx runs, while the default `simple` parser does not.
+assignment itself and fails before hppx runs, while the `simple` parser (the default of Express 5) does
+not.
+
+A property named `get` or `set` that other code plants on `Object.prototype` after hppx is loaded does
+not stop it either. Before 0.6.0 it did: under Express 5 without `strict`, a duplicate stayed in
+`req.query` with only a warning, and `?toString=1` failed with a 500 in every mode. If such a property is
+there earlier, loading hppx throws.
 
 **11. Key expansion never creates `$` operator keys.**
 MongoDB and similar stores read keys that start with `$` as query operators. Express 5's default
@@ -652,8 +781,9 @@ own, so hppx drops every dotted or bracketed key whose expansion would contain a
 with `$` (`password[$ne]`, `password.$ne`, `user[role][$in]`, `[$ne]`, `$where.`) before any part of
 it is written. Versions before 0.5.0 turned it into `{ password: { $ne: "x" } }`.
 
-- This applies to every source and to `sanitize()`. A dropped key is not reported as pollution (no
-  `*Polluted` entry, no `strict` rejection), just as with the blocked prototype keys.
+- This applies to every source and to `sanitize()`, except inside arrays in the input, where such a key
+  stays flat, as it was sent (FAQ 9). A dropped key is not reported as pollution (no `*Polluted` entry,
+  no `strict` rejection).
 - Only a leading `$` counts: `a[b$]` is expanded as usual.
 - Keys that expansion does not create are left alone: a flat `$top` or `$filter` (OData-style
   parameters), and operators that the `extended` parser or a JSON body already nested
