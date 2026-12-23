@@ -190,10 +190,8 @@ const pathSegmentCache = new Map<string, string[]>();
  *      before expansion (`hasOperatorSegment`), so expansion cannot create a
  *      MongoDB-style operator key. Different spellings that parse to the same path
  *      (`a` / `a[]` / `a.` / `[a]`, `a.b` / `a[b]`) are combined as duplicates
- *      by `expandObjectPaths`. A structural conflict (one spelling nests keys
- *      under a path that another spelling assigns a value to) still resolves
- *      last-processed-wins, so a value it overwrites is not combined with
- *      later spellings of that path.
+ *      by `expandObjectPaths`, and so is a structural conflict: one spelling
+ *      assigns a value to a path (`a`) and another nests keys under it (`a.b`).
  *
  *   3. Strict grammar enforcement here would be a behavioral change that
  *      could break legitimate users with unusual key shapes, while
@@ -246,10 +244,34 @@ function pushFlat(out: unknown[], value: unknown): void {
 }
 
 /**
+ * Returns the object that keys nested under an expanded value are written into,
+ * or `undefined` when they have to start a new one:
+ *   - a plain object: the object itself. A plain object that is directly the
+ *     value of a key in an expansion result was created by hppx (the caller's
+ *     occur only inside arrays), so writing into it is safe;
+ *   - an array hppx combined whose LAST element is an object hppx created: that
+ *     element. Keys that follow each other therefore stay in one object
+ *     (`a=1&a.b=2&a.c=3` gives `["1", { b: "2", c: "3" }]`);
+ *   - anything else (a scalar, the caller's array, a combined array that ends in
+ *     a value, also when that value is an object of the caller's): `undefined`.
+ */
+function openObject(value: unknown, owned: WeakSet<object>): Record<string, unknown> | undefined {
+  if (isPlainObject(value)) return value;
+  if (!Array.isArray(value) || !owned.has(value)) return undefined;
+  const last: unknown = value[value.length - 1];
+  return isPlainObject(last) && owned.has(last) ? last : undefined;
+}
+
+/**
  * Merges every own key of `source` into `target`; both are plain objects built
- * by key expansion. A key that holds a plain object on both sides is merged one
- * level down; every other key goes through `assignExpanded`, so each write stays
- * guarded and same-leaf duplicates are combined.
+ * by key expansion, and `source` is discarded afterwards. Every value ends up
+ * where it would if both objects had been sent flat, one after the other:
+ *   - nested keys on the incoming side (an object, or the object that leads a
+ *     combined array) go into the open object of the existing value
+ *     (`openObject`), one level down; what follows them in that combined array
+ *     is appended after it;
+ *   - every other key goes through `assignExpanded`, so each write stays guarded
+ *     and duplicates are combined.
  *
  * Iterative on purpose (explicit work stack, no recursion): the overlap of two
  * expanded trees can be far deeper than `maxDepth`, because a single dotted key
@@ -259,7 +281,7 @@ function pushFlat(out: unknown[], value: unknown): void {
 function mergePlainInto(
   target: Record<string, unknown>,
   source: Record<string, unknown>,
-  owned: WeakSet<unknown[]>,
+  owned: WeakSet<object>,
 ): void {
   const stack: [Record<string, unknown>, Record<string, unknown>][] = [[target, source]];
   while (stack.length > 0) {
@@ -267,10 +289,24 @@ function mergePlainInto(
     for (const k of Object.keys(s)) {
       const incoming = s[k];
       const existing = Object.prototype.hasOwnProperty.call(t, k) ? t[k] : undefined;
-      if (isPlainObject(existing) && isPlainObject(incoming)) {
-        stack.push([existing, incoming]);
-      } else {
+      const receiver = openObject(existing, owned);
+      const combined = Array.isArray(incoming) && owned.has(incoming) ? incoming : undefined;
+      const leading: unknown = combined ? combined[0] : incoming;
+      // A combined array can also start with an object of the caller's (an
+      // element of an array it sent): that is a value, never merged into.
+      if (!receiver || !isPlainObject(leading) || (combined && !owned.has(leading))) {
         assignExpanded(t, k, incoming, owned);
+        continue;
+      }
+      stack.push([receiver, leading]);
+      if (!combined) continue;
+      if (Array.isArray(existing)) {
+        for (let i = 1; i < combined.length; i++) existing.push(combined[i]);
+      } else {
+        // `source` is discarded after the merge, so its array can be reused.
+        combined[0] = receiver;
+        owned.add(receiver);
+        defineOwn(t, k, combined);
       }
     }
   }
@@ -278,33 +314,36 @@ function mergePlainInto(
 
 /**
  * Resolves a write of `incoming` to a key that already holds `existing` in an
- * expansion result:
- *   - both plain objects: `incoming` is merged into `existing` (`mergePlainInto`);
- *   - exactly one plain object: a structural conflict, the last-processed value
- *     (`incoming`) wins;
- *   - neither: the same leaf was spelled twice (`a` / `a[]` / `a.` / `[a]`), so
- *     both values are kept, each flattened one level, in an array that
- *     `detectAndReduce` then reports as pollution.
+ * expansion result. The key was sent more than once:
+ *   - `incoming` holds nested keys and `existing` has an open object for them
+ *     (`openObject`): they are merged into that object (`mergePlainInto`). With
+ *     two plain objects this is no duplicate, only two parts of one object;
+ *   - anything else is a duplicate: the same leaf spelled twice (`a` / `a[]` /
+ *     `a.` / `[a]`), or a value and nested keys for the same parameter (`a` and
+ *     `a.b`, in either order). Both sides are kept in key order, each flattened
+ *     one level, in an array that `detectAndReduce` then reports as pollution.
  *
  * `existing` may alias caller-owned data (expansion passes non-plain values
  * through by reference), so the first collision at a leaf builds a NEW array and
  * records it in `owned`; later collisions at that leaf append to it in place,
- * which keeps many colliding spellings linear instead of quadratic.
+ * which keeps many colliding spellings linear instead of quadratic. An object
+ * hppx created is recorded too when it enters such an array: that is how
+ * `openObject` tells it from an object of the caller's in the same array.
  */
-function mergeExpandedValue(
-  existing: unknown,
-  incoming: unknown,
-  owned: WeakSet<unknown[]>,
-): unknown {
-  if (isPlainObject(existing) && isPlainObject(incoming)) {
-    mergePlainInto(existing, incoming, owned);
-    return existing;
+function mergeExpandedValue(existing: unknown, incoming: unknown, owned: WeakSet<object>): unknown {
+  if (isPlainObject(incoming)) {
+    const receiver = openObject(existing, owned);
+    if (receiver) {
+      mergePlainInto(receiver, incoming, owned);
+      return existing;
+    }
+    owned.add(incoming);
   }
-  if (isPlainObject(existing) || isPlainObject(incoming)) return incoming;
   if (Array.isArray(existing) && owned.has(existing)) {
     pushFlat(existing, incoming);
     return existing;
   }
+  if (isPlainObject(existing)) owned.add(existing);
   const out: unknown[] = [];
   pushFlat(out, existing);
   pushFlat(out, incoming);
@@ -321,7 +360,7 @@ function assignExpanded(
   target: Record<string, unknown>,
   key: string,
   value: unknown,
-  owned: WeakSet<unknown[]>,
+  owned: WeakSet<object>,
 ): void {
   if (BLOCKED_KEYS.has(key)) return;
   if (Object.prototype.hasOwnProperty.call(target, key)) {
@@ -332,26 +371,31 @@ function assignExpanded(
 }
 
 /**
- * Expansion-path counterpart of `setIn`. Intermediate segments are walked with
- * the same rules (a dangerous segment aborts the write; a segment that is not an
- * own plain object becomes a fresh `{}`), then the leaf is handed to
- * `assignExpanded`, which guards it and combines same-leaf duplicates instead of
- * overwriting them. Callers guarantee a non-empty `path`.
+ * Expansion-path counterpart of `setIn`: it combines where `setIn` overwrites.
+ * Each intermediate segment is walked into the open object of the value it holds
+ * (`openObject`, own properties only). Where there is none, a fresh `{}` is
+ * written through `assignExpanded`, so a value already there is kept beside it as
+ * a duplicate. The leaf goes through `assignExpanded` as well. A dangerous
+ * segment aborts the write and leaves the objects created before it in place.
+ * Callers guarantee a non-empty `path`.
  */
 function setInExpanded(
   target: Record<string, unknown>,
   path: string[],
   value: unknown,
-  owned: WeakSet<unknown[]>,
+  owned: WeakSet<object>,
 ): void {
   let cur: Record<string, unknown> = target;
   for (let i = 0; i < path.length - 1; i++) {
     const k = path[i]!;
     if (BLOCKED_KEYS.has(k)) return;
-    if (!Object.prototype.hasOwnProperty.call(cur, k) || !isPlainObject(cur[k])) {
-      defineOwn(cur, k, {});
+    const held = Object.prototype.hasOwnProperty.call(cur, k) ? cur[k] : undefined;
+    let next = openObject(held, owned);
+    if (!next) {
+      next = {};
+      assignExpanded(cur, k, next, owned);
     }
-    cur = cur[k] as Record<string, unknown>;
+    cur = next;
   }
   assignExpanded(cur, path[path.length - 1]!, value, owned);
 }
@@ -376,7 +420,7 @@ function expandObjectPaths(
   maxDepth = 20,
   currentDepth = 0,
   seen?: WeakSet<object>,
-  owned: WeakSet<unknown[]> = new WeakSet<unknown[]>(),
+  owned: WeakSet<object> = new WeakSet<object>(),
 ): Record<string, unknown> {
   if (currentDepth > maxDepth) {
     throw new Error(`Maximum object depth (${maxDepth}) exceeded`);
@@ -707,10 +751,11 @@ function setIn(target: Record<string, unknown>, path: string[], value: unknown):
     const k = path[i]!;
     // Additional prototype pollution protection
     if (BLOCKED_KEYS.has(k)) return;
-    // Descend only into an OWN plain object (same rule as setInExpanded): an
-    // inherited one, such as a plain object planted on Object.prototype by
-    // pollution elsewhere in the process, is shared by every object, and
-    // writing into it would spread request data process-wide.
+    // Descend only into an OWN plain object: an inherited one, such as a plain
+    // object planted on Object.prototype by pollution elsewhere in the process,
+    // is shared by every object, and writing into it would spread request data
+    // process-wide. Any other value is replaced: unlike setInExpanded, this
+    // function overwrites, it never combines.
     if (!Object.prototype.hasOwnProperty.call(cur, k) || !isPlainObject(cur[k])) {
       // Create a new plain object to avoid pollution
       defineOwn(cur, k, {});

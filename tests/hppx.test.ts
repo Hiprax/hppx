@@ -268,8 +268,8 @@ describe("hppx - nested and strategies", () => {
 // tell a framework array from an injected one, so T2.1/T2.2 pin that any array in
 // req.params is reduced and reported as pollution, whatever its origin. These
 // tests inject the arrays via a route-level pre-middleware that sets req.params
-// before hppx runs, exercising the shared detection loop at
-// src/index.ts:991-1083 for the "params" source. Real Express 5 splat params are
+// before hppx runs, exercising the shared detection loop for the
+// "params" source. Real Express 5 splat params are
 // pinned in tests/hppx.express5.test.ts ("hppx - Express 5 wildcard (splat) params")
 // and documented in README FAQ 8.
 describe("hppx - req.params end-to-end (C1)", () => {
@@ -318,7 +318,7 @@ describe("hppx - req.params end-to-end (C1)", () => {
       (_req: any, res: any) => res.json({}),
     );
     await request(app).get("/item");
-    // src/index.ts:1104-1118: callback fires once per polluted source; the
+    // The callback fires once per polluted source; the
     // fully-qualified key is "<source>.<key>", so "params.id" here
     expect(events).toEqual([{ source: "params", pollutedKeys: ["params.id"] }]);
   });
@@ -335,7 +335,7 @@ describe("hppx - req.params end-to-end (C1)", () => {
       (_req: any, res: any) => res.json({ ok: true }),
     );
     const res = await request(app).get("/item");
-    // src/index.ts:1123-1130: strict mode short-circuits with 400 before next()
+    // Strict mode short-circuits with 400 before next()
     expect(res.status).toBe(400);
     expect(res.body.code).toBe("HPP_DETECTED");
     expect(res.body.pollutedParameters).toEqual(["params.id"]);

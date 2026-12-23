@@ -610,7 +610,7 @@ describe("hppx - Coverage for Edge Cases", () => {
       const app = express();
 
       // Define req.body as a getter that throws a string (not an Error instance)
-      // This exercises the catch block's non-Error wrapping at src/index.ts:1136
+      // This exercises the non-Error wrapping in the middleware's catch block
       app.use((req: any, _res, next) => {
         Object.defineProperty(req, "body", {
           get() {

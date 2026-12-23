@@ -284,36 +284,47 @@ describe("empty-array characterization — current intended behavior (C2)", () =
   });
 });
 
-describe("scalar–dotted key collision — current intended behavior (C3)", () => {
+describe("a scalar and a dotted key for one parameter are a duplicate (C3)", () => {
   // Pins: expandObjectPaths processes keys in JavaScript object insertion order.
-  // When a scalar key and a dotted key share a path prefix ('a' and 'a.b'), the
-  // conflict is structural (exactly one side is a plain object) and the
-  // LAST-processed key wins by overwriting. Same-leaf duplicates ('a' and 'a[]',
-  // 'a.b' and 'a[b]') are different: they are combined and detected as pollution
-  // while the earlier value is still in place, see tests/hppx.key-collision.test.ts.
-  // A value that a structural conflict has already overwritten is gone, so a later
-  // spelling of the same leaf is not combined with it. Do NOT change
-  // expandObjectPaths or its write helpers to alter this structural ordering.
+  // When a scalar key and a dotted key share a path prefix ('a' and 'a.b'), one
+  // spelling assigns the parameter a value and the other nests keys under it: a
+  // structural conflict. It is a duplicate like 'a' and 'a[]': both shapes are
+  // combined in key order and reduced by mergeStrategy, so neither one silently
+  // replaces the other. keepLast alone cannot show that (it gave the same results
+  // when the later key overwrote the earlier one), so all three strategies are
+  // pinned. Reports, strict mode and the merge rules are covered in
+  // tests/hppx.structural-conflict.test.ts.
 
-  test("collision {a:1,'a.b':2} -> {a:{b:2}}: dotted key wins when processed last — pins current behavior", () => {
-    // 'a.b' is inserted after 'a'; expandObjectPaths expands it last and
-    // setInExpanded overwrites result.a (scalar 1) with {b:2} because it replaces
-    // any non-plain-object at an intermediate path segment with a fresh {}.
-    const result = sanitize({ a: 1, "a.b": 2 } as any);
-    expect(result).toEqual({ a: { b: 2 } });
-  });
+  test.each([
+    { mergeStrategy: "keepLast", expected: { a: { b: 2 } } },
+    { mergeStrategy: "keepFirst", expected: { a: 1 } },
+    { mergeStrategy: "combine", expected: { a: [1, { b: 2 }] } },
+  ] as const)(
+    "scalar, then dotted key {a:1,'a.b':2}: both shapes count, in key order ($mergeStrategy)",
+    ({ mergeStrategy, expected }) => {
+      const result = sanitize<Record<string, unknown>>({ a: 1, "a.b": 2 }, { mergeStrategy });
+      expect(result).toEqual(expected);
+      expect(Object.keys(result)).toEqual(["a"]);
+    },
+  );
 
-  test("collision reversed {'a.b':2,a:1} -> {a:1}: plain key wins when processed last — pins current behavior", () => {
-    // 'a' is processed after 'a.b' expansion; assignExpanded overwrites the nested
-    // object {b:2} with the scalar 1 because exactly one side is a plain object.
-    const result = sanitize({ "a.b": 2, a: 1 } as any);
-    expect(result).toEqual({ a: 1 });
-  });
+  test.each([
+    { mergeStrategy: "keepLast", expected: { a: 1 } },
+    { mergeStrategy: "keepFirst", expected: { a: { b: 2 } } },
+    { mergeStrategy: "combine", expected: { a: [{ b: 2 }, 1] } },
+  ] as const)(
+    "dotted key, then scalar {'a.b':2,a:1}: both shapes count, in key order ($mergeStrategy)",
+    ({ mergeStrategy, expected }) => {
+      const result = sanitize<Record<string, unknown>>({ "a.b": 2, a: 1 }, { mergeStrategy });
+      expect(result).toEqual(expected);
+      expect(Object.keys(result)).toEqual(["a"]);
+    },
+  );
 });
 
 describe("cross-source partial mutation on limit error — in-order in-place commit model (C9)", () => {
   // Pins: sources are processed in order (the `sources` array) and each source's sanitized
-  // result is committed in-place to req via setReqPropertySafe (src/index.ts:1037) before the
+  // result is committed in-place to req via setReqPropertySafe before the
   // next source begins. When a later source exceeds maxDepth or maxKeys, the error is forwarded
   // to next() immediately — but any earlier sources that already completed are already sanitized
   // on req while the throwing source stays raw.
@@ -324,7 +335,7 @@ describe("cross-source partial mutation on limit error — in-order in-place com
   test("earlier source (query) committed in-place before later source (body) throws on maxDepth — pins current behavior", () => {
     // Pins the in-order, in-place commit model: req.query is reduced and written
     // to req before body processing even starts. A body that exceeds maxDepth causes
-    // expandObjectPaths (src/index.ts:1019) to throw, which the outer catch forwards to
+    // expandObjectPaths to throw, which the outer catch forwards to
     // next(error). At that point req.query is already { x: "2" } and req.body is unchanged.
     const middleware = hppx({
       maxDepth: 1,
@@ -362,9 +373,9 @@ describe("cross-source partial mutation on limit error — in-order in-place com
 
 describe("combine + whitelist interaction — current intended behavior (C4)", () => {
   // Pins: detectAndReduce stores the original (pre-combine) cloned array in the polluted tree
-  // (src/index.ts:731), then mergeValues flattens it for the cleaned output. Afterwards,
+  // (setIn in processNode), then mergeValues flattens it for the cleaned output. Afterwards,
   // moveWhitelistedFromPolluted restores the raw polluted-tree entry into cleaned for whitelisted
-  // keys (src/index.ts:626-655). This means whitelisted keys preserve the un-flattened array —
+  // keys. This means whitelisted keys preserve the un-flattened array —
   // the data-preservation contract documented in the README as "Keys allowed to remain as arrays".
   // Do NOT alter this two-pass flow (detectAndReduce → moveWhitelistedFromPolluted).
 
@@ -392,7 +403,7 @@ describe("combine + whitelist interaction — current intended behavior (C4)", (
 
   test("combine + whitelist middleware: req.queryPolluted pruned empty for whitelisted key — pins current behavior", async () => {
     // Pins: after moveWhitelistedFromPolluted restores x from polluted tree, pollutedTree.x is
-    // deleted (src/index.ts:649), so req.queryPolluted becomes {} even though pollution was
+    // deleted, so req.queryPolluted becomes {} even though pollution was
     // detected. The query value is preserved as the raw array from the polluted tree.
     const app = express();
     app.use(

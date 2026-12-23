@@ -6,6 +6,25 @@ A minor release with behavior changes: duplicates that were hidden by a nested s
 parameter, or by an object keyed by index, are now detected, reduced and reported like any other
 duplicate. No API changes.
 
+### Breaking
+
+- **A parameter that arrives both as a value and with nested keys is a duplicate.** One spelling
+  assigns `a` a value and another nests keys under it (`?a=1&a.b=2`, in either order). The later
+  shape used to replace the earlier one without a signal, and a nested key between two plain
+  spellings (`?role=user&role[x]=1&role[]=admin`) hid that duplicate from `strict` mode, from
+  `keepFirst` and from every report. Both shapes are now combined in key order, like any other
+  duplicate: `strict` answers 400, `req.queryPolluted.a` is `["1", { b: "2" }]`, `keepFirst` gives
+  `"1"` and `combine` keeps the array. Nested keys that follow each other stay in one object. With
+  the default `keepLast`, the reduced value of flat keys (`a`, `a.b`, `a[b]`) stays what it was; it
+  can differ where such a conflict sits inside a nested object of the input (JSON bodies,
+  `sanitize()`) or where an empty array takes part. Whitelists and limits see the combined array:
+  `whitelist: ["a"]` restores `["1", { b: "2" }]` instead of `{ b: "2" }`, `whitelist: ["a.b"]` no
+  longer restores a duplicated `a.b` while `a` also has a value, `maxArrayLength` can cut the later
+  shape, the array counts as one level for `maxDepth`, and `maxKeys` also counts the nested keys that
+  a later value used to replace. There is no option to switch this off. **Migration:** send a
+  parameter either as a value or with nested keys, not both (`src/index.ts`, `openObject`,
+  `mergePlainInto`, `mergeExpandedValue`, `setInExpanded`).
+
 ### Fixed
 
 - `npm run release:prepare` bumps `package-lock.json` together with `package.json`. It wrote only
@@ -44,6 +63,26 @@ duplicate. No API changes.
   rejected the two blank lines it used to leave below the stub. A missing `# Changelog` title is now
   added; without one, the stub used to land after the first line of the file, inside the newest
   section (`scripts/_lib.mjs`, `changelogStub`, `insertChangelogStub`).
+
+### Tests
+
+- New `tests/hppx.structural-conflict.test.ts`: a value and nested keys for one parameter, in every
+  key order and merge strategy, through `sanitize()` and the middleware, with the reports, the
+  `strict` answer and the requests that must still pass.
+- Seeded random tests in the same file: 2,000 flat inputs are checked against a model computed from
+  the input alone (whether a duplicate is reported, when `strict` answers 400, the full result of
+  `keepLast` and `combine`, and the shape `keepFirst` keeps), and 1,000 nested inputs must give what
+  the same values give when they are sent flat. A failure prints the seed and the input. An overlap
+  of 12,000 levels with a conflict at each one ends in the depth error, never in a stack overflow,
+  and 8,000 spellings of one parameter keep every value in order.
+- The pins for `{ a: 1, "a.b": 2 }` and the reverse order keep their inputs and `keepLast` results
+  and now cover `keepFirst` and `combine`, the two strategies that show whether both shapes were
+  kept. The case `a=1` with `a.__proto__` in the collision tests expects `["1", {}]` under `combine`
+  instead of `{}`. Comments that described the old rule are rewritten
+  (`tests/hppx.edgecases.test.ts`, `tests/hppx.key-collision.test.ts`).
+- Test comments name the code they refer to instead of line numbers in `src/index.ts`, which had
+  drifted (`hppx`, `hppx.edgecases`, `hppx.whitelist-semantics`, `hppx.coverage` and
+  `hppx.security` in `tests/`).
 
 ## v0.5.0 - $-key-safe expansion, TypeScript 7 CommonJS types & array trimming (2026-09-28)
 
