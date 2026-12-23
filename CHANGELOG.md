@@ -19,9 +19,11 @@ invisible characters are rejected in keys. No API changes.
   keeps the array. Nested keys that follow each other stay in one object. With the default
   `keepLast`, the reduced value of flat keys (`a`, `a.b`, `a[b]`) stays what it was; it can differ
   where such a conflict sits inside a nested object of the input (in a JSON body, in `sanitize()`,
-  or nested by an `extended` parser) or where an empty array takes part. Whitelists and limits see
-  the combined array: `whitelist: ["a"]` restores `["1", { b: "2" }]` instead of `{ b: "2" }`,
-  `whitelist: ["a.b"]` no longer restores a duplicated `a.b` while `a` also has a value,
+  or nested by an `extended` parser), where an empty array takes part, or where the value is a list
+  that arrives as an object (next entry). Whitelists and limits see the combined array:
+  `whitelist: ["a"]` restores `["1", { b: "2" }]` instead of `{ b: "2" }`, `whitelist: ["a.b"]` no
+  longer restores a duplicated `a.b` while `a` also has a value, a restored array takes the duplicates
+  inside it along, so `onPollutionDetected` may have nothing left to report (README, FAQ 7),
   `maxArrayLength` can cut the later shape, the array counts as one level for `maxDepth`, and
   `maxKeys` also counts the nested keys that a later value used to replace. There is no option to
   switch this off. **Migration:** send a parameter either as a value or with nested keys, not both
@@ -101,6 +103,11 @@ invisible characters are rejected in keys. No API changes.
   not reported as pollution, and values are not checked. The zero-width space (U+200B) and the
   zero-width joiners (U+200C, U+200D) stay accepted, because real names use them (`src/index.ts`,
   `FORBIDDEN_KEY_CHARS`).
+- A property named `get` or `set` that prototype pollution elsewhere in the process puts on
+  `Object.prototype` after hppx is loaded no longer stops hppx from writing its results.
+  `Object.defineProperty` also reads the fields its descriptor inherits, so it threw: under Express 5
+  `req.query` kept its duplicates, with only a warning (`strict` still answered 400), and a key such
+  as `toString` failed the request with a 500 (`src/index.ts`, `dataDescriptor`).
 
 ### Documentation
 
@@ -115,8 +122,9 @@ invisible characters are rejected in keys. No API changes.
 - README, options: `onPollutionDetected` and `logger` are not awaited, and what happens when one of them
   fails. Behavior that did not change but was not stated: a body whose top level is an array is not
   processed, `excludePaths` is compared with a path relative to the mount point, `preserveNull: false`
-  does not reach arrays that `whitelist` restores, and a source replaced after the first `hppx()` is not
-  sanitized again.
+  does not reach arrays that `whitelist` restores, a source replaced after the first `hppx()` is not
+  sanitized again, and the keys of objects inside an array are not expanded, so a dotted or bracketed
+  `$` name stays flat there.
 - README: the lists of rejected key characters name the Arabic letter mark and the line and paragraph
   separators (FAQ 4, the protections table, Features).
 - README, corrected: an instance that finds a source already processed still applies its own `sources`,
@@ -157,8 +165,8 @@ invisible characters are rejected in keys. No API changes.
 
 ### Tests
 
-- 1135 tests in 18 suites, up from 372 in 14. The coverage floor in `jest.config.ts` rises to the
-  measured values: 100% of statements (was 99.77%) and 96.94% of branches (was 96.16%); functions and
+- 1139 tests in 18 suites, up from 372 in 14. The coverage floor in `jest.config.ts` rises to the
+  measured values: 100% of statements (was 99.77%) and 96.97% of branches (was 96.16%); functions and
   lines stay at 100%.
 - New `tests/hppx.structural-conflict.test.ts`: a value and nested keys for one parameter, in every
   key order and merge strategy, through `sanitize()` and the middleware, with the reports, the
@@ -206,6 +214,9 @@ invisible characters are rejected in keys. No API changes.
   under the `simple` and the `extended` query parser. Values that contain them are kept, and so are
   keys with the nearest accepted code points, the zero-width space or the zero-width joiners
   (`tests/hppx.security.test.ts`).
+- A `get` or a `set` on `Object.prototype` while hppx runs: a real request with a duplicate and a
+  `toString` key gets the usual result, polluted tree and hidden properties, nothing is logged, and
+  `sanitize()` keeps keys with inherited names (`tests/hppx.security.test.ts`).
 - Three behaviors that no test covered are pinned. `req.queryPolluted` holds copies of the arrays and
   plain objects that were sent, at every level (`tests/hppx.security.test.ts`). An instance logs a
   failed write to a read-only request once per property and request, also when `sources` lists the
@@ -263,15 +274,15 @@ invisible characters are rejected in keys. No API changes.
 
 ### Verified
 
-- `npm run verify`: all 7 gates pass on Node 24.22.3, 18.20.8 and 26.15.1, each after a clean
-  `npm ci`; `npm test`: 1135/1135, also in random order (`--randomize`, seeds 1625062370 and
-  -980196620); `npm audit`: 0 vulnerabilities.
+- `npm run verify`: all 7 gates pass on Node 24.22.3, 18.20.8, 20.20.2, 22.24.0 and 26.15.1, each
+  after a clean `npm ci`; `npm test`: 1139/1139, also in random order (`--randomize`, seeds 1533460844
+  and -1743731152); `npm audit`: 0 vulnerabilities.
 - CodeQL 2.27.7 `security-and-quality` suite, run locally on the release tree: 0 results. `actionlint`
   1.7.12 and `zizmor` 1.30.1 report no findings in the workflows.
 - TypeScript 7.0.2 compiles CommonJS (`.cts`, `.cjs`) and ESM consumers of the packed tarball with 0
   errors.
 - The packed tarball in a project of its own with Express 5.3.0 and `qs` 6.17.2, through `require()` and
-  `import`, on the same three Node.js versions: with `strict` and the default query parser,
+  `import`, on Node.js 24.22.3, 18.20.8 and 26.15.1: with `strict` and the default query parser,
   `?role=user&role[x]=1&role[]=admin` is answered with 400 and `["query.role"]`; under the `extended`
   parser a parameter repeated 21 times is answered with 400, as 20 times is, and with `whitelist` and
   without `strict` the route gets an array of 21 values; an `async` `logger` that fails leaves the

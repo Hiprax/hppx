@@ -96,6 +96,21 @@ function readOnlySetOf(keys: Iterable<string>): ReadonlySet<string> {
 const DANGEROUS_KEYS: ReadonlySet<string> = readOnlySetOf(BLOCKED_KEYS);
 
 /**
+ * Returns the descriptor of a data property; `mutable` sets both `writable` and
+ * `configurable`. `Object.defineProperty` also reads the fields a descriptor
+ * inherits: a `get` or `set` that prototype pollution elsewhere in the process put
+ * on `Object.prototype` would make every definition throw. Only then is the
+ * descriptor cut off from its prototype, because defining with one that has no
+ * prototype takes about twice as long.
+ */
+function dataDescriptor(value: unknown, mutable: boolean, enumerable: boolean): PropertyDescriptor {
+  const descriptor = { value, writable: mutable, configurable: mutable, enumerable };
+  return "get" in descriptor || "set" in descriptor
+    ? Object.setPrototypeOf(descriptor, null)
+    : descriptor;
+}
+
+/**
  * Writes `value` as an own, enumerable, writable data property, as `JSON.parse`
  * and object spread do. Every write into an object hppx builds goes through
  * here. Plain assignment to a name the object only inherits consults the
@@ -107,12 +122,7 @@ const DANGEROUS_KEYS: ReadonlySet<string> = readOnlySetOf(BLOCKED_KEYS);
  */
 function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
   if (key in target && !Object.prototype.hasOwnProperty.call(target, key)) {
-    Object.defineProperty(target, key, {
-      value,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
+    Object.defineProperty(target, key, dataDescriptor(value, true, true));
   } else {
     target[key] = value;
   }
@@ -538,12 +548,7 @@ function setReqPropertySafe(
   try {
     const desc = Object.getOwnPropertyDescriptor(target, key);
     if (!desc || desc.configurable !== false) {
-      Object.defineProperty(target, key, {
-        value,
-        writable: true,
-        configurable: true,
-        enumerable,
-      });
+      Object.defineProperty(target, key, dataDescriptor(value, true, enumerable));
       return true;
     }
     // desc is non-configurable; defineProperty cannot be used.
@@ -600,12 +605,7 @@ function setReqPropertySafe(
  */
 function setInternalFlag(req: Record<string, unknown>, key: string): void {
   try {
-    Object.defineProperty(req, key, {
-      value: true,
-      writable: false,
-      configurable: false,
-      enumerable: false,
-    });
+    Object.defineProperty(req, key, dataDescriptor(true, false, false));
   } catch (_) {
     try {
       req[key] = true;

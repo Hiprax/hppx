@@ -1556,6 +1556,73 @@ describe("hppx - Security Features", () => {
     });
   });
 
+  describe("a `get` or `set` planted on Object.prototype does not stop the writes", () => {
+    // `Object.defineProperty` also reads the fields its descriptor inherits. With an
+    // ordinary object as the descriptor, prototype pollution elsewhere in the process
+    // makes every definition throw: Express 5's `req.query` then kept the duplicate.
+    const plant = (field: string) => {
+      (Object.prototype as Record<string, unknown>)[field] = "planted";
+    };
+    const unplant = () => {
+      for (const field of ["get", "set"]) {
+        delete (Object.prototype as Record<string, unknown>)[field];
+      }
+    };
+    afterEach(unplant);
+
+    test.each(["get", "set"])(
+      "Object.prototype.%s: a request is sanitized as usual",
+      async (field) => {
+        const logged: unknown[] = [];
+        const middleware = hppx({ logger: (entry) => logged.push(entry), logPollution: false });
+        let flag: PropertyDescriptor | undefined;
+        const app = express();
+        // Planted only while hppx runs, so nothing else in the process meets it.
+        app.use((req, res, next) => {
+          plant(field);
+          try {
+            middleware(req, res, (err) => {
+              unplant();
+              flag = Object.getOwnPropertyDescriptor(req, "__hppxProcessed_query");
+              next(err);
+            });
+          } finally {
+            unplant();
+          }
+        });
+        app.get("/", (req, res) => {
+          res.json({ query: req.query, queryPolluted: req.queryPolluted, keys: Object.keys(req) });
+        });
+
+        const res = await request(app).get("/?a=1&a=2&toString=x");
+
+        expect(res.status).toBe(200);
+        expect(res.body.query).toEqual({ a: "2", toString: "x" });
+        expect(res.body.queryPolluted).toEqual({ a: ["1", "2"] });
+        expect(res.body.keys).toContain("query");
+        expect(res.body.keys).not.toContain("queryPolluted");
+        expect(flag).toEqual({
+          value: true,
+          writable: false,
+          enumerable: false,
+          configurable: false,
+        });
+        expect(logged).toEqual([]);
+      },
+    );
+
+    test.each(["get", "set"])("Object.prototype.%s: sanitize() keeps inherited names", (field) => {
+      plant(field);
+      const cleaned = sanitize<Record<string, unknown>>({ toString: ["1", "2"], "valueOf.x": "3" });
+      unplant();
+
+      expect(Object.entries(cleaned)).toEqual([
+        ["toString", "2"],
+        ["valueOf", { x: "3" }],
+      ]);
+    });
+  });
+
   describe("Non-enumerable *Polluted properties", () => {
     function invokeDirectly(mw: ReturnType<typeof hppx>, reqOverrides: Record<string, unknown>) {
       const req: any = { headers: {}, ...reqOverrides };
